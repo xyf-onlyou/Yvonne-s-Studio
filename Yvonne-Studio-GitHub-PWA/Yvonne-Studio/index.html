@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="rose">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#eec5cb">
+  <meta name="description" content="Yvonne's Studio — 一个纯前端、本地存储的个人工作台。">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Yvonne's Studio">
+  <title>Yvonne's Studio · Personal Workspace</title>
+
+  <!-- 首屏应用皮肤，避免闪白。只读取本地设置，不依赖网络。 -->
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('ah.v1.settings');
+        var theme = raw ? JSON.parse(raw).theme : 'rose';
+        if (!/^(rose|noir|blush)$/.test(theme || '')) theme = 'rose';
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) {
+        document.documentElement.setAttribute('data-theme', 'rose');
+      }
+    })();
+  </script>
+
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="512x512" href="icon.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#view-scroll">跳到主内容</a>
+  <div class="wallpaper" aria-hidden="true"></div>
+  <div class="wallpaper-grain" aria-hidden="true"></div>
+
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" aria-label="工作台导航">
+      <div class="brand">
+        <div class="brand-orbit">
+          <canvas class="brand-orbit-canvas" id="brand-orbit-canvas" width="400" height="400" aria-hidden="true"></canvas>
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" role="img" aria-label="Yvonne's Studio 标志">
+              <g class="petals">
+                <ellipse cx="32" cy="18" rx="10.5" ry="14"/>
+                <ellipse cx="32" cy="46" rx="10.5" ry="14"/>
+                <ellipse cx="18" cy="32" rx="14" ry="10.5"/>
+                <ellipse cx="46" cy="32" rx="14" ry="10.5"/>
+              </g>
+              <circle cx="32" cy="32" r="6.4" class="flower-core"/>
+            </svg>
+          </div>
+        </div>
+        <p class="brand-name">Yvonne's Studio</p>
+        <p class="brand-sub">PERSONAL WORKSPACE</p>
+        <p class="brand-note">soft by nature · wild at heart</p>
+      </div>
+
+      <div class="sidebar-stitch" aria-hidden="true"></div>
+      <nav class="main-nav" id="main-nav" aria-label="栏目"></nav>
+
+      <div class="sidebar-bottom">
+        <section class="side-section" aria-labelledby="skin-label">
+          <p class="micro" id="skin-label">SKIN · 皮肤</p>
+          <div class="theme-options" id="theme-options"></div>
+        </section>
+
+        <section class="side-section" aria-labelledby="backup-label">
+          <p class="micro" id="backup-label">BACKUP · 备份</p>
+          <div class="backup-actions">
+            <button class="mini-btn" type="button" data-action="export-backup">
+              <span aria-hidden="true">↓</span> 导出
+            </button>
+            <button class="mini-btn" type="button" data-action="import-backup">
+              <span aria-hidden="true">↑</span> 导入
+            </button>
+          </div>
+          <p class="storage-note" id="storage-note">本地存储 · 正在检查</p>
+        </section>
+
+        <button class="settings-link" type="button" data-action="open-settings">
+          <span class="settings-link-icon" aria-hidden="true">✦</span>
+          设置与偏好
+        </button>
+      </div>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <header class="topbar">
+        <div class="topbar-copy">
+          <p class="topbar-date" id="top-date">—</p>
+          <div class="topbar-title-row">
+            <h1 class="topbar-title" id="top-title">今日</h1>
+            <span class="topbar-kicker" id="top-kicker">TODAY</span>
+          </div>
+          <p class="topbar-sub" id="top-sub">先把今天过成一张干净的纸。</p>
+        </div>
+
+        <div class="topbar-tools">
+          <div class="global-search" id="global-search-wrap" role="search">
+            <span class="search-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="M16 16l4.2 4.2"/></svg>
+            </span>
+            <input
+              id="global-search"
+              type="search"
+              placeholder="搜索任务、便签、站点、提示词…"
+              autocomplete="off"
+              aria-label="全局搜索"
+              aria-controls="search-results"
+              aria-expanded="false"
+            >
+            <kbd class="search-kbd" aria-hidden="true">⌘ K</kbd>
+            <div class="search-results" id="search-results" role="listbox" aria-label="搜索结果" hidden></div>
+          </div>
+
+          <button class="round-btn top-settings-btn" type="button" data-action="open-settings" aria-label="打开设置">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="mobile-date" id="mobile-date" aria-hidden="true"></div>
+
+      <div class="view-scroll" id="view-scroll" tabindex="-1">
+        <section class="view is-active" id="view-today" data-view="today" aria-label="今日"></section>
+        <section class="view" id="view-plan" data-view="plan" aria-label="计划"></section>
+        <section class="view" id="view-mood" data-view="mood" aria-label="灵感板"></section>
+        <section class="view" id="view-library" data-view="library" aria-label="集萃室"></section>
+        <section class="view" id="view-trends" data-view="trends" aria-label="风向"></section>
+        <section class="view" id="view-studio" data-view="studio" aria-label="画室"></section>
+        <section class="view" id="view-room" data-view="room" aria-label="房间"></section>
+        <section class="view" id="view-role" data-view="role" aria-label="角色"></section>
+        <section class="view" id="view-moodlog" data-view="moodlog" aria-label="心情"></section>
+      </div>
+
+      <footer class="workspace-footer">
+        <span>LOCAL ONLY · 数据只保存在此浏览器</span>
+        <span class="footer-heart">made for slow, good work.</span>
+      </footer>
+    </main>
+  </div>
+
+  <div class="modal-root" id="modal-root" hidden>
+    <div class="modal-backdrop" data-modal-close="1"></div>
+    <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <button class="modal-close" id="modal-close" type="button" aria-label="关闭" data-modal-close="1">×</button>
+      <div class="modal-scroll">
+        <p class="modal-eyebrow" id="modal-eyebrow"></p>
+        <h2 class="modal-title" id="modal-title"></h2>
+        <div class="modal-content" id="modal-content"></div>
+      </div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <div class="note-detail" id="note-detail" hidden>
+    <div class="note-detail-card" role="dialog" aria-modal="true" aria-labelledby="note-detail-title">
+      <button class="note-detail-close" type="button" data-note-detail-close aria-label="关闭便签详情">×</button>
+      <div id="note-detail-content"></div>
+    </div>
+  </div>
+
+  <div class="toast-root" id="toast-root" aria-live="polite" aria-atomic="true"></div>
+
+  <input id="backup-file-input" type="file" accept="application/json,.json" hidden>
+  <input id="mood-upload-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" multiple hidden>
+
+  <noscript>
+    <div class="noscript-note">这个工作台需要 JavaScript 才能运行，请允许 JavaScript 后刷新页面。</div>
+  </noscript>
+
+  <script src="data.js" defer></script>
+  <!-- 动效与手势增强：加载失败时 app.js 会自动降级为原生实现 -->
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/interactjs@1.10.27/dist/interact.min.js" defer></script>
+  <script src="app.js" defer></script>
+  <script>
+    (function () {
+      if (!('serviceWorker' in navigator)) return;
+      if (!/^https?:$/.test(location.protocol)) return;
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function (err) {
+          console.warn('Service Worker 注册失败：', err);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
