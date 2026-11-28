@@ -1,0 +1,30 @@
+{
+  "id": "./",
+  "name": "Yvonne's Studio · Personal Workspace",
+  "short_name": "Yvonne's Studio",
+  "description": "一个纯前端、本地存储的个人工作台。任务、便签、心情、画室与角色引擎，都留在这台设备上。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f7e8e5",
+  "theme_color": "#eec5cb",
+  "categories": ["productivity", "lifestyle"],
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
