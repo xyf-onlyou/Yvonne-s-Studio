@@ -1,12 +1,12 @@
 /* Yvonne's Studio — offline shell service worker */
-const CACHE_NAME = 'yvonne-studio-v1';
-const SHELL = [
+const CACHE_NAME = 'yvonne-studio-v2';
+const urlsToCache = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './data.js',
-  './manifest.webmanifest',
+  './manifest.json',
   './icon.png',
   './icon-192.png',
   './assets/fonts/NotoSansSC-Regular.woff2',
@@ -21,7 +21,7 @@ const SHELL = [
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE_NAME).then(function (cache) {
-      return Promise.all(SHELL.map(function (url) {
+      return Promise.all(urlsToCache.map(function (url) {
         return cache.add(url).catch(function (err) {
           console.warn('缓存失败，跳过：', url, err);
         });

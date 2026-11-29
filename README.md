@@ -1,6 +1,6 @@
 # Yvonne's Studio · 个人工作台
 
-一个纯前端、零后端、零账号的个人工作台。手账 / ins 拼贴风，桌面与手机浏览器都能用；所有数据只保存在当前浏览器。
+一个纯前端界面 + Supabase 云端数据的个人工作台。手账 / ins 拼贴风，桌面与手机浏览器都能用；本地缓存继续保留，登录后按账户同步 `ws_` 四张表。
 
 - 站点名：**Yvonne's Studio**
 - 副标题：**PERSONAL WORKSPACE**
@@ -16,11 +16,12 @@
 个人工作台/
 ├─ index.html                页面骨架、主题首屏脚本
 ├─ styles.css                三套皮肤、布局、组件、响应式
-├─ app.js                    数据层、九个栏目、搜索、日历、音频、角色引擎、飞书通知、备份
+├─ app.js                    数据层、九个栏目、搜索、日历、音频、角色引擎、Supabase 同步、备份
 ├─ data.js                   静态配置与初始资料
+├─ supabase-schema.sql       Supabase 四表 + RLS 建表 SQL
 ├─ icon.png                  512×512 应用图标 / favicon
 ├─ icon-192.png              192×192 PWA 安装图标
-├─ manifest.webmanifest      PWA 清单
+├─ manifest.json             PWA 清单
 ├─ sw.js                     Service Worker 离线缓存
 ├─ assets/
 │  ├─ fonts/                 Noto Sans SC / Yozai 字体
@@ -54,7 +55,7 @@
 
 项目已带：
 
-- `manifest.webmanifest`
+- `manifest.json`
 - `icon.png`（512×512）与 `icon-192.png`
 - `sw.js` Service Worker 离线缓存
 - 页面底部自动注册 Service Worker
@@ -65,12 +66,14 @@
 2. 也可以打开「设置与偏好 → APP · 桌面应用 → 安装到桌面」；
 3. 安装后以独立窗口运行，断网后仍能打开已缓存的页面壳。
 
-> `file://` 双击打开不支持 Service Worker 和 PWA 安装，这是浏览器安全限制；需要安装时请用 `localhost` 或静态托管地址。SW 缓存使用 `yvonne-studio-v1` 版本号，更新静态文件后可在 `sw.js` 中递增版本。
+> `file://` 双击打开不支持 Service Worker 和 PWA 安装，这是浏览器安全限制；需要安装时请用 `localhost` 或静态托管地址。SW 缓存使用 `yvonne-studio-v2` 版本号，更新静态文件后可在 `sw.js` 中递增版本。
 
 ### 浏览器建议
 
 - Chrome / Edge 最新版最稳。
-- 数据按浏览器 + 访问地址隔离：换浏览器、清缓存或换地址会看到不同数据，请用 JSON 备份迁移。
+- 数据按 Supabase 账户隔离；未登录时使用当前浏览器的本地缓存。
+- 换浏览器或换设备后，登录同一个 Supabase 账户即可拉取云端数据。
+- 仍建议定期用 JSON 备份迁移图片和画室快照。
 - 首次打开包含少量示例任务、日程、便签、心情记录和一个示例角色，方便你马上看到布局；可直接删除，也可以从 `data.js` 调整分类。
 
 ---
@@ -79,16 +82,17 @@
 
 | 存储 | 内容 |
 |---|---|
+| Supabase `ws_todos / ws_moods / ws_notes / ws_roles` | 登录用户的云端待办、心情、便签、角色配置；RLS 按 `auth.uid()` 隔离 |
 | `localStorage` | 设置、任务、日程、便签、心情记录、角色配置/运行状态、三块画布的贴图坐标、站点、色卡、提示词、风向缓存 |
 | IndexedDB `ah.v1.assets` | 灵感板图片 Blob、画室自动保存快照 |
 
-- 所有写操作经过 `app.js` 里的统一数据层 `Store` / `ImageStore` / `SketchStore`。
-- 刷新、关闭标签页、重启浏览器后数据保留。
+- 所有写操作先经过 `Store` 做本地乐观更新，再由云端队列异步同步 `ws_` 表。
+- 刷新、关闭标签页、重启浏览器后本地缓存保留；登录后从 Supabase 拉取账户数据。
 - 侧栏/设置里提供：
-  - **导出全部 JSON**：含所有结构化数据、灵感板图片（Base64）和画室快照。
-  - **导入恢复**：校验后覆盖当前数据，并刷新页面。
+  - **导出全部 JSON**：先从 Supabase 拉取当前用户数据，再含灵感板图片（Base64）和画室快照。
+  - **导入恢复**：校验后覆盖本地并批量写回 `ws_` 表。
+  - **清空我的云端数据**：只 DELETE 当前用户的四张 `ws_` 表。
 - 备份文件可能较大（尤其图片多时），这是为了换机可完整恢复。
-- 清空浏览器数据前请务必先导出备份。
 
 ---
 
@@ -230,28 +234,26 @@
   - 补生成任务会继续参与自动完成判定。
 - 角色配置和运行状态保存在 `localStorage.ah.v1.roles`，随 JSON 备份导出/导入。
 
-### 飞书通知
+### Supabase 云端同步
 
-「设置与偏好 → FEISHU · 飞书通知」可以保存自定义机器人 Webhook：
+工作台复用同一个 Supabase 项目，但使用独立的 `ws_` 四张表：
 
-- 输入框内容写入 `localStorage.ah.v1.settings.feishuWebhook`。
-- 「发送测试」会发一条测试消息；「保存 Webhook」只保存，不自动发。
-- 核心函数：
+- `ws_todos`
+- `ws_moods`
+- `ws_notes`
+- `ws_roles`
 
-```js
-sendFeishuNotify(roleName, actionType, content)
-→ POST { msg_type: 'text', content: { text } }
-```
+建表与 RLS SQL 在 [supabase-schema.sql](supabase-schema.sql)，必须先在 Supabase SQL Editor 执行。
 
-- 自动通知时机：
-  - 角色自主生成「待办」：`【角色名】新待办：「xxx」`
-  - 角色自主生成「心情记录」：`【角色名】心情记录：😌 ...`
-  - 角色提醒未完成任务：`【角色名】提醒您：待办事项「xxx」还未完成哦`
-  - 离线补生成：合并成一条，如 `【小明】在你离开期间，生成了 2 条心情、1 个待办`
-- 自动完成不会发飞书。
-- 每条未完成任务按角色冷却时间最多提醒一次，避免轰炸。
-- 请求外层有 `try-catch`、8 秒超时和 `no-cors` 兜底；失败只写 console，不阻塞页面。
-- 飞书 Webhook 在浏览器端可能受 CORS 限制；若浏览器仍拦截，请改用支持 CORS 的代理，或直接使用飞书官方客户端。默认不会因为通知失败而白屏。
+- 页面启动时检查 Supabase Auth 会话；未登录显示邮箱 / 密码登录注册层。
+- 登录后从 `ws_` 表拉取当前用户数据并渲染。
+- 所有写操作先更新本地缓存和界面，再 debounce 异步推送云端。
+- 推送失败会回滚到上一次成功同步的快照并提示。
+- RLS 使用 `auth.uid() = user_id`，用户只能读写自己的数据；信封网站的表不会被访问或修改。
+- 「导出」会先从 Supabase 拉取当前用户数据，再与本地图片/画室快照一起导出。
+- 「导入」会把恢复后的数据批量写回 `ws_` 表。
+- 「清空我的云端数据」只 DELETE 当前用户的四张 `ws_` 表。
+- Supabase 配置在 `app.js` 顶部：项目根 URL 不带 `/rest/v1/`，客户端变量名为 `sb`，避免与全局 `supabase` 冲突。
 
 ### 心情
 
@@ -431,7 +433,8 @@ const TREND_CONFIG = {
 
 ## 8. 已知边界与限制
 
-- **没有任何后端、云端上传、账号、云同步**；换设备只能靠 JSON 备份。
+- **没有自建后端**；云端依赖 Supabase Auth 与 `ws_` 表，仍可用“本地模式”离线查看。
+- 换设备需要登录同一个 Supabase 账户，或使用 JSON 备份迁移。
 - **GSAP / interact.js 通过 CDN 引入**：联网时获得完整动效与手势；CDN 不通时 GSAP 关联动效降级、interact 手势自动回退到 Pointer Events，页面本身仍可运行。
 - **桌面通知**需要浏览器权限；不同浏览器/协议下支持情况可能不同。页面内提醒不依赖通知权限。
 - **关闭页面后不会后台计时**；提醒只在页面打开时检查。
@@ -486,7 +489,7 @@ const TREND_CONFIG = {
 - 角色内容与用户内容混排；今日/计划待办右侧显示 `[角色名]` 或 `[我]`；心情顶部 `All / 我 / 角色` 过滤；
 - 桌面端四周留白、背景铺满、工作台悬浮外阴影；960px 以下恢复满屏；
 - Logo 15 秒漂浮旋转 + Canvas 2D 七轨星体环绕；
-- 飞书 Webhook 设置、测试发送、角色待办/心情通知、未完成提醒、离线汇总；
+- Supabase 登录/注册、会话保持、云端 ws_ 四表拉取与乐观同步、失败回滚；
 - PWA：manifest、512/192 图标、Service Worker 离线壳与「安装到桌面」入口；
 - JSON 导出包含图片与画室快照，导入覆盖恢复；
 - 三套皮肤持久化；

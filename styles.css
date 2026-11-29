@@ -692,6 +692,16 @@ html[data-theme="noir"] .theme-option.is-active {
   color: var(--ink);
 }
 
+.mini-btn.is-danger {
+  color: #b15e5e;
+  border-color: rgba(177, 94, 94, 0.28);
+}
+.mini-btn.is-danger:hover {
+  background: rgba(177, 94, 94, 0.08);
+  border-color: rgba(177, 94, 94, 0.5);
+  color: #a34f4f;
+}
+
 html[data-theme="noir"] .mini-btn {
   background: rgba(255, 255, 255, 0.04);
 }
@@ -4937,29 +4947,6 @@ body.is-modal-open {
   height: 19px;
 }
 
-.feishu-webhook-input {
-  margin-top: 7px;
-  width: 100%;
-  max-width: 560px;
-  font-family: var(--mono);
-  font-size: 9px;
-}
-.feishu-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 9px;
-}
-.feishu-status {
-  margin-top: 7px;
-  transition: color 0.2s ease;
-}
-.feishu-status.is-ok { color: #6f8d6b; }
-.feishu-status.is-error { color: #b15e5e; }
-.feishu-status.is-muted { color: var(--ink-faint); }
-html[data-theme="noir"] .feishu-status.is-ok { color: #9fbea0; }
-html[data-theme="noir"] .feishu-status.is-error { color: #e09a9a; }
-
 .settings-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -6374,6 +6361,142 @@ a[href]:active {
     animation: none;
   }
 }
+
+/* ====================== 16.5 云端登录门 / Supabase ====================== */
+body.auth-locked {
+  overflow: hidden;
+}
+body.auth-locked .app-shell {
+  filter: blur(10px);
+  pointer-events: none;
+  user-select: none;
+}
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: grid;
+  place-items: center;
+  padding: 22px;
+  background:
+    radial-gradient(circle at 50% 20%, rgba(255, 255, 255, 0.18), transparent 55%),
+    rgba(31, 22, 20, 0.54);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.auth-gate[hidden] { display: none; }
+
+.auth-card {
+  position: relative;
+  width: min(420px, 100%);
+  padding: 30px 28px 24px;
+  border: 1px solid rgba(255, 255, 255, 0.46);
+  border-radius: 18px;
+  background: var(--card-strong);
+  box-shadow: 0 28px 80px rgba(20, 12, 10, 0.32);
+  overflow: hidden;
+}
+.auth-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: var(--paper-tex);
+  background-size: 320px auto;
+  opacity: 0.22;
+  mix-blend-mode: multiply;
+}
+.auth-card > * { position: relative; z-index: 1; }
+
+.auth-orbit {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 50%;
+}
+.auth-orbit span {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: rotate(var(--a)) translateY(-21px);
+}
+.auth-orbit span:nth-child(1) { --a: 20deg; }
+.auth-orbit span:nth-child(2) { --a: 140deg; }
+.auth-orbit span:nth-child(3) { --a: 260deg; }
+
+.auth-eyebrow {
+  color: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 8px;
+  letter-spacing: 0.2em;
+}
+.auth-title {
+  margin-top: 7px;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 29px;
+  line-height: 1.2;
+}
+.auth-copy {
+  margin-top: 7px;
+  color: var(--ink-faint);
+  font-size: 11px;
+  line-height: 1.65;
+}
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 18px;
+}
+.auth-form .form-label { margin-top: 3px; }
+.auth-form .form-input {
+  width: 100%;
+  min-height: 36px;
+}
+.auth-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.auth-actions .btn { flex: 1; }
+.auth-message {
+  min-height: 18px;
+  margin-top: 10px;
+  color: var(--ink-soft);
+  font-size: 10px;
+  line-height: 1.5;
+}
+.auth-message.is-error { color: #b15e5e; }
+.auth-message.is-ok { color: #6f8d6b; }
+.auth-local {
+  margin-top: 9px;
+  padding: 0;
+  color: var(--ink-faint);
+  font-size: 9px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.auth-local:hover { color: var(--ink-soft); }
+
+html[data-theme="noir"] .auth-card {
+  border-color: rgba(255, 255, 255, 0.12);
+}
+html[data-theme="noir"] .auth-gate {
+  background:
+    radial-gradient(circle at 50% 20%, rgba(255, 255, 255, 0.06), transparent 55%),
+    rgba(0, 0, 0, 0.62);
+}
+html[data-theme="noir"] .auth-message.is-error { color: #e09a9a; }
+html[data-theme="noir"] .auth-message.is-ok { color: #9fbea0; }
 
 /* GSAP 接管后关闭指定区域的 CSS 过渡，避免双重缓动 */
 body.gsap-ready button,

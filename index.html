@@ -24,15 +24,38 @@
     })();
   </script>
 
-  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="manifest" href="manifest.json">
   <link rel="icon" type="image/png" sizes="512x512" href="icon.png">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body class="auth-locked">
   <a class="skip-link" href="#view-scroll">跳到主内容</a>
   <div class="wallpaper" aria-hidden="true"></div>
   <div class="wallpaper-grain" aria-hidden="true"></div>
+
+  <div class="auth-gate" id="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-orbit" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </div>
+      <p class="auth-eyebrow">YVONNE'S STUDIO · CLOUD</p>
+      <h2 class="auth-title" id="auth-title">登录你的工作台</h2>
+      <p class="auth-copy">使用 Supabase 账户登录。数据会按账户隔离保存在云端。</p>
+      <form class="auth-form" id="auth-form" novalidate>
+        <label class="form-label" for="auth-email">邮箱</label>
+        <input class="form-input" id="auth-email" type="email" autocomplete="email" placeholder="you@example.com" required>
+        <label class="form-label" for="auth-password">密码</label>
+        <input class="form-input" id="auth-password" type="password" autocomplete="current-password" placeholder="至少 6 位字符" required minlength="6">
+        <div class="auth-actions">
+          <button class="btn btn-accent" type="submit" id="auth-login-btn">登录</button>
+          <button class="btn btn-ghost" type="button" id="auth-register-btn">注册</button>
+        </div>
+      </form>
+      <p class="auth-message" id="auth-message" role="status"></p>
+      <button class="auth-local" type="button" id="auth-local-btn">先以本地模式查看</button>
+    </div>
+  </div>
 
   <div class="app-shell" id="app-shell">
     <aside class="sidebar" aria-label="工作台导航">
@@ -170,6 +193,7 @@
     <div class="noscript-note">这个工作台需要 JavaScript 才能运行，请允许 JavaScript 后刷新页面。</div>
   </noscript>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
   <script src="data.js" defer></script>
   <!-- 动效与手势增强：加载失败时 app.js 会自动降级为原生实现 -->
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js" defer></script>

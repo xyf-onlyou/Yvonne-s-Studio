@@ -57,6 +57,33 @@
   ];
 
   /* ==========================================================================
+     Supabase 配置
+     - createClient 使用项目根 URL，不要带 /rest/v1/
+     - anon / publishable key 只用于浏览器
+     - 四张 ws_ 表通过 RLS 与同一 Supabase 项目中的其他应用物理隔离
+     ========================================================================== */
+  const SUPABASE_URL = 'https://jofzpvlhravtoqwettkn.supabase.co';
+  const SUPABASE_ANON_KEY = 'sb_publishable_wix6yVQGxI-M9n4m2y2t0g_kths3UVB';
+  let sb = null;
+  try {
+    if (window.supabase && typeof window.supabase.createClient === 'function') {
+      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+      });
+    }
+  } catch (err) {
+    console.warn('Supabase 初始化失败：', err);
+    sb = null;
+  }
+
+  const CLOUD_TABLE_NAMES = {
+    todos: 'ws_todos',
+    moods: 'ws_moods',
+    notes: 'ws_notes',
+    roles: 'ws_roles'
+  };
+
+  /* ==========================================================================
      01. 常量与工具
      ========================================================================== */
   const KEYS = {
@@ -350,6 +377,7 @@
     function write(key, value, options) {
       const raw = JSON.stringify(value);
       const ok = rawSet(key, raw);
+      if (typeof queueCloudSync === 'function') queueCloudSync(key);
       if (!(options && options.silent)) {
         document.dispatchEvent(new CustomEvent('ah:datachange', { detail: { key: key } }));
         scheduleStorageNote();
@@ -421,6 +449,511 @@
       getRaw: rawGet
     };
   })();
+
+  /* ==========================================================================
+     Supabase Cloud Sync
+     - localStorage 继续作为乐观缓存 / 离线缓存
+     - ws_ 四张表为云端持久层
+     - 所有写操作先本地渲染，再 debounce 推送
+     ========================================================================== */
+  const CLOUD_SYNC_KEYS = [KEYS.tasks, KEYS.notes, KEYS.moods, KEYS.roles];
+  const cloudState = {
+    user: null,
+    userId: null,
+    ready: false,
+    hydrating: false,
+    syncing: false,
+    pulling: null,
+    pending: new Set(),
+    timer: null,
+    snapshots: {},
+    disabled: false
+  };
+
+  function cloudIsActive() {
+    return !!(sb && cloudState.user && !cloudState.disabled);
+  }
+
+  function setAuthMessage(message, tone) {
+    const el = $('#auth-message');
+    if (!el) return;
+    el.textContent = message || '';
+    el.className = 'auth-message' + (tone ? ' is-' + tone : '');
+  }
+
+  function showAuthGate(show) {
+    const gate = $('#auth-gate');
+    if (!gate) return;
+    gate.hidden = !show;
+    document.body.classList.toggle('auth-locked', show);
+    if (show) {
+      setTimeout(function () {
+        const email = $('#auth-email');
+        if (email && !email.value) email.focus();
+      }, 80);
+    }
+  }
+
+  function cloudRowKey(content) {
+    if (!content || typeof content !== 'object') return '';
+    if (content.__kind === 'categories') return '__categories__';
+    return content.id ? String(content.id) : '';
+  }
+
+  function cloudDesiredRows(key) {
+    if (key === KEYS.tasks) {
+      const data = Store.read(KEYS.tasks, { categories: [], tasks: [] });
+      const rows = [{
+        key: '__categories__',
+        content: { __kind: 'categories', categories: data.categories || [] }
+      }];
+      (data.tasks || []).forEach(function (task) {
+        if (task && task.id) rows.push({ key: String(task.id), content: task });
+      });
+      return rows;
+    }
+    if (key === KEYS.notes) {
+      return (Store.read(KEYS.notes, []) || []).filter(function (note) {
+        return note && note.id;
+      }).map(function (note) {
+        return { key: String(note.id), content: note };
+      });
+    }
+    if (key === KEYS.moods) {
+      const moods = Store.read(KEYS.moods, {});
+      const rows = [];
+      Object.keys(moods || {}).forEach(function (date) {
+        (moods[date] || []).forEach(function (mood) {
+          if (!mood || !mood.id) return;
+          rows.push({
+            key: String(mood.id),
+            content: Object.assign({}, mood, { __date: date })
+          });
+        });
+      });
+      return rows;
+    }
+    return [];
+  }
+
+  async function cloudFetchRows(table, columns) {
+    if (!cloudIsActive()) return [];
+    const result = await sb.from(table).select(columns).eq('user_id', cloudState.userId);
+    if (result.error) throw result.error;
+    return result.data || [];
+  }
+
+  async function syncCloudRows(table, desired) {
+    if (!cloudIsActive()) return;
+    const rows = await cloudFetchRows(table, 'id, content');
+    const byKey = new Map();
+    rows.forEach(function (row) {
+      const key = cloudRowKey(row.content);
+      if (key) byKey.set(key, row);
+    });
+    const desiredKeys = new Set(desired.map(function (item) { return item.key; }));
+
+    for (let i = 0; i < desired.length; i += 1) {
+      const item = desired[i];
+      const current = byKey.get(item.key);
+      if (current) {
+        const update = await sb.from(table)
+          .update({ content: item.content, updated_at: new Date().toISOString() })
+          .eq('id', current.id)
+          .eq('user_id', cloudState.userId);
+        if (update.error) throw update.error;
+      } else {
+        const insert = await sb.from(table).insert({
+          user_id: cloudState.userId,
+          content: item.content
+        });
+        if (insert.error) throw insert.error;
+      }
+    }
+
+    const stale = rows.filter(function (row) {
+      const key = cloudRowKey(row.content);
+      return !desiredKeys.has(key);
+    }).map(function (row) { return row.id; });
+
+    if (stale.length) {
+      const deletion = await sb.from(table).delete().in('id', stale).eq('user_id', cloudState.userId);
+      if (deletion.error) throw deletion.error;
+    }
+  }
+
+  async function syncCloudRoles() {
+    if (!cloudIsActive()) return;
+    const roleStore = Store.read(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} });
+    const result = await sb.from(CLOUD_TABLE_NAMES.roles)
+      .select('id, data')
+      .eq('user_id', cloudState.userId);
+    if (result.error) throw result.error;
+    const rows = result.data || [];
+    if (rows[0]) {
+      const update = await sb.from(CLOUD_TABLE_NAMES.roles)
+        .update({ data: roleStore, updated_at: new Date().toISOString() })
+        .eq('id', rows[0].id)
+        .eq('user_id', cloudState.userId);
+      if (update.error) throw update.error;
+      if (rows.length > 1) {
+        const deletion = await sb.from(CLOUD_TABLE_NAMES.roles)
+          .delete()
+          .in('id', rows.slice(1).map(function (row) { return row.id; }))
+          .eq('user_id', cloudState.userId);
+        if (deletion.error) throw deletion.error;
+      }
+    } else {
+      const insert = await sb.from(CLOUD_TABLE_NAMES.roles).insert({
+        user_id: cloudState.userId,
+        data: roleStore
+      });
+      if (insert.error) throw insert.error;
+    }
+  }
+
+  async function pushCloudKey(key) {
+    if (!cloudIsActive()) return;
+    if (key === KEYS.roles) {
+      await syncCloudRoles();
+      return;
+    }
+    const table = key === KEYS.tasks ? CLOUD_TABLE_NAMES.todos
+      : key === KEYS.notes ? CLOUD_TABLE_NAMES.notes
+      : key === KEYS.moods ? CLOUD_TABLE_NAMES.moods : '';
+    if (!table) return;
+    await syncCloudRows(table, cloudDesiredRows(key));
+  }
+
+  async function pushAllCloud() {
+    if (!cloudIsActive()) return;
+    for (let i = 0; i < CLOUD_SYNC_KEYS.length; i += 1) {
+      await pushCloudKey(CLOUD_SYNC_KEYS[i]);
+    }
+  }
+
+  async function flushCloudQueue() {
+    if (!cloudIsActive() || cloudState.hydrating || !cloudState.pending.size) return;
+    if (cloudState.syncing) {
+      cloudState.timer = setTimeout(flushCloudQueue, 500);
+      return;
+    }
+    cloudState.syncing = true;
+    const keys = Array.from(cloudState.pending);
+    cloudState.pending.clear();
+    try {
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const before = JSON.stringify(Store.read(key, null));
+        try {
+          await pushCloudKey(key);
+          cloudState.snapshots[key] = before;
+        } catch (err) {
+          console.warn('云端同步失败：', key, err);
+          const current = JSON.stringify(Store.read(key, null));
+          if (current === before && Object.prototype.hasOwnProperty.call(cloudState.snapshots, key)) {
+            cloudState.hydrating = true;
+            Store.write(key, JSON.parse(cloudState.snapshots[key]), { silent: true });
+            cloudState.hydrating = false;
+            if (AppState.booted) renderCurrentView();
+          }
+          toast('云端同步失败，已回滚到上次同步状态：' + (err.message || '网络错误'), 'error', 5600);
+        }
+      }
+    } finally {
+      cloudState.syncing = false;
+      if (cloudState.pending.size) {
+        cloudState.timer = setTimeout(flushCloudQueue, 650);
+      }
+    }
+  }
+
+  function queueCloudSync(key) {
+    if (!cloudIsActive() || cloudState.hydrating) return;
+    if (CLOUD_SYNC_KEYS.indexOf(key) < 0) return;
+    cloudState.pending.add(key);
+    if (cloudState.timer) clearTimeout(cloudState.timer);
+    cloudState.timer = setTimeout(flushCloudQueue, 450);
+  }
+
+  async function pullCloudData(options) {
+    if (!cloudIsActive()) return;
+    if (cloudState.pulling) return cloudState.pulling;
+    const opts = options || {};
+    cloudState.pulling = (async function () {
+      const [todoRows, noteRows, moodRows, roleRows] = await Promise.all([
+        cloudFetchRows(CLOUD_TABLE_NAMES.todos, 'id, content, created_at'),
+        cloudFetchRows(CLOUD_TABLE_NAMES.notes, 'id, content, created_at'),
+        cloudFetchRows(CLOUD_TABLE_NAMES.moods, 'id, content, created_at'),
+        cloudFetchRows(CLOUD_TABLE_NAMES.roles, 'id, data, created_at')
+      ]);
+
+      const empty = !todoRows.length && !noteRows.length && !moodRows.length && !roleRows.length;
+      cloudState.hydrating = true;
+      try {
+        if (empty) {
+          cloudState.ready = true;
+          await pushAllCloud();
+        } else {
+          if (todoRows.length) {
+            const taskData = { categories: [], tasks: [] };
+            todoRows.forEach(function (row) {
+              const content = row.content || {};
+              if (content.__kind === 'categories') {
+                taskData.categories = Array.isArray(content.categories) ? content.categories : [];
+              } else if (content.id) {
+                taskData.tasks.push(content);
+              }
+            });
+            Store.write(KEYS.tasks, taskData, { silent: true });
+          } else {
+            Store.write(KEYS.tasks, { categories: [], tasks: [] }, { silent: true });
+          }
+          if (noteRows.length) {
+            Store.write(KEYS.notes, noteRows.map(function (row) { return row.content; }).filter(Boolean), { silent: true });
+          } else {
+            Store.write(KEYS.notes, [], { silent: true });
+          }
+          if (moodRows.length) {
+            const moods = {};
+            moodRows.forEach(function (row) {
+              const content = Object.assign({}, row.content || {});
+              const date = content.__date || content.date || todayKey();
+              delete content.__date;
+              delete content.date;
+              if (!moods[date]) moods[date] = [];
+              moods[date].push(content);
+            });
+            Store.write(KEYS.moods, moods, { silent: true });
+          } else {
+            Store.write(KEYS.moods, {}, { silent: true });
+          }
+          if (roleRows.length && roleRows[0].data) {
+            Store.write(KEYS.roles, roleRows[0].data, { silent: true });
+          } else {
+            Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
+          }
+        }
+        cloudState.ready = true;
+        CLOUD_SYNC_KEYS.forEach(function (key) {
+          cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
+        });
+      } finally {
+        cloudState.hydrating = false;
+      }
+
+      if (!opts.silent && AppState.booted) {
+        renderCurrentView();
+        updateStorageNote();
+        toast('云端数据已同步', 'ok', 2400);
+      }
+    })();
+    try {
+      await cloudState.pulling;
+    } finally {
+      cloudState.pulling = null;
+    }
+  }
+
+  async function signInCloud(email, password) {
+    if (!sb) return { error: new Error('Supabase SDK 未加载') };
+    return sb.auth.signInWithPassword({ email: email, password: password });
+  }
+
+  async function registerCloud(email, password) {
+    if (!sb) return { error: new Error('Supabase SDK 未加载') };
+    return sb.auth.signUp({ email: email, password: password });
+  }
+
+  async function handleCloudSession(session) {
+    if (cloudState.disabled) return;
+    if (session && session.user) {
+      const uid = session.user.id;
+      if (cloudState.userId === uid && cloudState.ready) {
+        showAuthGate(false);
+        return;
+      }
+      cloudState.user = session.user;
+      cloudState.userId = uid;
+      cloudState.ready = false;
+      setAuthMessage('正在从云端同步数据…');
+      try {
+        await pullCloudData();
+        showAuthGate(false);
+      } catch (err) {
+        console.warn('云端初始化失败：', err);
+        setAuthMessage('云端同步失败：' + (err.message || '请检查 Supabase 配置和 SQL 是否已执行。'), 'error');
+        showAuthGate(true);
+      }
+    } else {
+      cloudState.user = null;
+      cloudState.userId = null;
+      cloudState.ready = false;
+      showAuthGate(true);
+      setAuthMessage('请登录后使用云端工作台。');
+    }
+  }
+
+  function initCloudAuth() {
+    const form = $('#auth-form');
+    const registerBtn = $('#auth-register-btn');
+    const localBtn = $('#auth-local-btn');
+    const loginBtn = $('#auth-login-btn');
+
+    if (!sb) {
+      setAuthMessage('Supabase SDK 加载失败，请检查网络或 CDN。仍可使用本地模式。', 'error');
+      showAuthGate(true);
+      if (localBtn) localBtn.addEventListener('click', function () {
+        cloudState.disabled = true;
+        showAuthGate(false);
+        toast('已进入本地模式；云端同步未启用。', 'warn', 3600);
+      });
+      return;
+    }
+
+    if (form) {
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        const email = String(($('#auth-email') || {}).value || '').trim();
+        const password = String(($('#auth-password') || {}).value || '');
+        if (!email || !password) {
+          setAuthMessage('请输入邮箱和密码。', 'error');
+          return;
+        }
+        if (loginBtn) loginBtn.disabled = true;
+        setAuthMessage('正在登录…');
+        const result = await signInCloud(email, password);
+        if (loginBtn) loginBtn.disabled = false;
+        if (result.error) {
+          setAuthMessage('登录失败：' + result.error.message, 'error');
+          return;
+        }
+        setAuthMessage('登录成功，正在同步…', 'ok');
+      });
+    }
+
+    if (registerBtn) {
+      registerBtn.addEventListener('click', async function () {
+        const email = String(($('#auth-email') || {}).value || '').trim();
+        const password = String(($('#auth-password') || {}).value || '');
+        if (!email || password.length < 6) {
+          setAuthMessage('请输入邮箱，密码至少 6 位。', 'error');
+          return;
+        }
+        setAuthMessage('正在注册…');
+        const result = await registerCloud(email, password);
+        if (result.error) {
+          setAuthMessage('注册失败：' + result.error.message, 'error');
+          return;
+        }
+        if (result.data && result.data.session) {
+          setAuthMessage('注册成功，正在同步…', 'ok');
+        } else {
+          setAuthMessage('注册成功，请先到邮箱完成验证，再回来登录。', 'ok');
+        }
+      });
+    }
+
+    if (localBtn) {
+      localBtn.addEventListener('click', function () {
+        cloudState.disabled = true;
+        showAuthGate(false);
+        toast('已进入本地模式；之后可在设置中重新登录并同步。', 'warn', 3600);
+      });
+    }
+
+    sb.auth.getSession().then(function (result) {
+      if (result.error) {
+        setAuthMessage('读取登录状态失败：' + result.error.message, 'error');
+        showAuthGate(true);
+        return;
+      }
+      handleCloudSession(result.data ? result.data.session : null);
+    });
+
+    sb.auth.onAuthStateChange(function (event, session) {
+      if (event === 'SIGNED_OUT') {
+        cloudState.user = null;
+        cloudState.userId = null;
+        cloudState.ready = false;
+        showAuthGate(true);
+        setAuthMessage('已退出登录。', 'muted');
+        return;
+      }
+      if (session && session.user) {
+        setTimeout(function () { handleCloudSession(session); }, 0);
+      }
+    });
+  }
+
+  async function signOutCloud() {
+    if (!sb) return;
+    await sb.auth.signOut();
+    cloudState.user = null;
+    cloudState.userId = null;
+    cloudState.ready = false;
+    showAuthGate(true);
+    setAuthMessage('已退出登录。', 'muted');
+  }
+
+  function openAuthGate() {
+    if (!sb) {
+      toast('Supabase SDK 未加载，无法登录。', 'error');
+      return;
+    }
+    cloudState.disabled = false;
+    showAuthGate(true);
+    setAuthMessage('登录后会从云端同步你的 ws_ 数据。');
+    sb.auth.getSession().then(function (result) {
+      if (result.data && result.data.session) handleCloudSession(result.data.session);
+    });
+  }
+
+  async function clearCloudData() {
+    if (!cloudIsActive()) {
+      toast('请先登录云端账户。', 'warn');
+      return;
+    }
+    const ok = await confirmDialog({
+      title: '清空云端数据？',
+      message: '只会删除当前登录用户的 ws_todos / ws_moods / ws_notes / ws_roles 数据。',
+      detail: '其他 Supabase 表和信封网站的数据不会受影响。此操作不可撤销。',
+      confirmText: '清空我的云端数据',
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      const tables = Object.keys(CLOUD_TABLE_NAMES).map(function (key) { return CLOUD_TABLE_NAMES[key]; });
+      for (let i = 0; i < tables.length; i += 1) {
+        const result = await sb.from(tables[i]).delete().eq('user_id', cloudState.userId);
+        if (result.error) throw result.error;
+      }
+      cloudState.hydrating = true;
+      Store.write(KEYS.tasks, { categories: [], tasks: [] }, { silent: true });
+      Store.write(KEYS.notes, [], { silent: true });
+      Store.write(KEYS.moods, {}, { silent: true });
+      Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
+      cloudState.hydrating = false;
+      CLOUD_SYNC_KEYS.forEach(function (key) {
+        cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
+      });
+      renderCurrentView();
+      updateStorageNote();
+      toast('当前用户的云端 ws_ 数据已清空', 'ok', 3200);
+    } catch (err) {
+      toast('清空失败：' + (err.message || '网络错误'), 'error', 5200);
+    }
+  }
+
+  async function cloudSnapshotForBackup() {
+    if (!cloudIsActive()) return null;
+    await pullCloudData({ silent: true });
+    const out = {};
+    CLOUD_SYNC_KEYS.forEach(function (key) {
+      out[key] = Store.read(key, null);
+    });
+    return out;
+  }
 
   const scheduleStorageNote = debounce(function () {
     updateStorageNote();
@@ -734,7 +1267,6 @@
         settings: {
           theme: APP.defaultTheme,
           notificationsEnabled: false,
-          feishuWebhook: '',
           audio: { volume: 0.55, trackId: 'rain' },
           version: APP.schemaVersion
         },
@@ -1088,12 +1620,11 @@
     const s = Store.read(KEYS.settings, {
       theme: APP.defaultTheme,
       notificationsEnabled: false,
-      feishuWebhook: '',
       audio: { volume: 0.55, trackId: 'rain' },
       version: APP.schemaVersion
     });
     if (!s || typeof s !== 'object') {
-      return { theme: APP.defaultTheme, notificationsEnabled: false, feishuWebhook: '', audio: { volume: 0.55, trackId: 'rain' }, version: APP.schemaVersion };
+      return { theme: APP.defaultTheme, notificationsEnabled: false, audio: { volume: 0.55, trackId: 'rain' }, version: APP.schemaVersion };
     }
     if (!THEMES[s.theme]) s.theme = APP.defaultTheme;
     if (!s.audio || typeof s.audio !== 'object') s.audio = { volume: 0.55, trackId: 'rain' };
@@ -1101,7 +1632,6 @@
     if (!Number.isFinite(s.audio.volume)) s.audio.volume = 0.55;
     if (!D.AMBIENT_TRACKS.some(function (t) { return t.id === s.audio.trackId; })) s.audio.trackId = 'rain';
     s.notificationsEnabled = !!s.notificationsEnabled;
-    s.feishuWebhook = typeof s.feishuWebhook === 'string' ? s.feishuWebhook.trim() : '';
     return s;
   }
 
@@ -5299,114 +5829,6 @@
     return value + (settings && settings.cooldownUnit === 'minutes' ? ' 分钟' : ' 小时');
   }
 
-  function hasFeishuWebhook() {
-    return !!settings().feishuWebhook;
-  }
-
-  async function sendFeishuNotify(roleName, actionType, content) {
-    const cfg = settings();
-    const url = (cfg.feishuWebhook || '').trim();
-    if (!url) return { ok: false, reason: 'no-webhook' };
-    if (typeof fetch !== 'function') return { ok: false, reason: 'no-fetch' };
-    const prefix = roleName ? '【' + roleName + '】' : '';
-    const action = actionType ? actionType + '：' : '';
-    const text = prefix + action + String(content || '');
-    const body = JSON.stringify({ msg_type: 'text', content: { text: text } });
-    let timer = null;
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      if (controller) timer = setTimeout(function () { controller.abort(); }, 8000);
-      const response = await fetch(url, {
-        method: 'POST',
-        mode: 'cors',
-        headers: { 'Content-Type': 'application/json' },
-        body: body,
-        signal: controller ? controller.signal : undefined
-      });
-      if (timer) clearTimeout(timer);
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      const data = await response.json().catch(function () { return null; });
-      if (data && typeof data.code === 'number' && data.code !== 0) {
-        throw new Error(data.msg || ('飞书返回 code ' + data.code));
-      }
-      return { ok: true };
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      // 飞书 Webhook 在浏览器端可能受 CORS 限制；no-cors 作为兜底，至少不阻塞页面。
-      try {
-        await fetch(url, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-          body: body
-        });
-        return { ok: true, opaque: true };
-      } catch (fallbackErr) {
-        console.warn('飞书通知发送失败：', err, fallbackErr);
-        return { ok: false, error: String(err && err.message ? err.message : err) };
-      }
-    }
-  }
-
-  function feishuOfflineSummary(counts) {
-    const parts = [];
-    if (counts.moods) parts.push(counts.moods + ' 条心情');
-    if (counts.todos) parts.push(counts.todos + ' 个待办');
-    if (counts.notes) parts.push(counts.notes + ' 条便签');
-    return parts.length ? '在你离开期间，生成了 ' + parts.join('、') : '';
-  }
-
-  function setFeishuStatus(message, tone) {
-    const el = $('#settings-feishu-status');
-    if (!el) return;
-    el.textContent = message;
-    el.className = 'form-hint feishu-status' + (tone ? ' is-' + tone : '');
-  }
-
-  function saveFeishuWebhook() {
-    const input = $('#settings-feishu-webhook');
-    if (!input) return;
-    const value = String(input.value || '').trim();
-    if (value && !/^https?:\/\//i.test(value)) {
-      setFeishuStatus('请输入以 http:// 或 https:// 开头的 Webhook 地址。', 'error');
-      toast('Webhook 地址格式不正确', 'warn');
-      return;
-    }
-    const s = settings();
-    s.feishuWebhook = value;
-    saveSettings(s);
-    input.value = value;
-    setFeishuStatus(value ? '已保存。角色自主生成待办/心情或提醒未完成任务时会发送通知。' : '已清空。角色不会发送飞书通知。', value ? 'ok' : 'muted');
-    toast(value ? '飞书 Webhook 已保存' : '飞书 Webhook 已清空', 'ok');
-  }
-
-  async function testFeishuNotify() {
-    const input = $('#settings-feishu-webhook');
-    const value = input ? String(input.value || '').trim() : settings().feishuWebhook;
-    if (!value) {
-      setFeishuStatus('请先填写并保存 Webhook 地址。', 'error');
-      return;
-    }
-    if (!/^https?:\/\//i.test(value)) {
-      setFeishuStatus('Webhook 地址必须以 http:// 或 https:// 开头。', 'error');
-      return;
-    }
-    const s = settings();
-    if (s.feishuWebhook !== value) {
-      s.feishuWebhook = value;
-      saveSettings(s);
-    }
-    setFeishuStatus('正在发送测试消息…', 'muted');
-    const result = await sendFeishuNotify('Yvonne', '测试', '飞书通知已连接，角色引擎可以开始工作了。');
-    if (result.ok) {
-      setFeishuStatus('测试消息已发送。若飞书未收到，请检查机器人是否启用、CORS 或地址是否完整。', 'ok');
-      toast('飞书测试消息已发送', 'ok');
-    } else {
-      setFeishuStatus('发送失败：' + (result.error || result.reason || '未知错误'), 'error');
-      toast('飞书测试失败，请检查 Webhook 和网络', 'warn');
-    }
-  }
-
   async function installApp() {
     if (!deferredInstallPrompt) {
       toast('请用 Chrome / Edge 通过 HTTPS 或 localhost 打开，在浏览器菜单选择「安装应用 / 添加到桌面」。', 'warn', 5200);
@@ -5678,7 +6100,7 @@
     return rolePick(role, 'chats', '');
   }
 
-  function createRoleTodo(role, at, notify) {
+  function createRoleTodo(role, at) {
     const data = Store.read(KEYS.tasks, { categories: [], tasks: [] });
     data.categories = data.categories || [];
     data.tasks = data.tasks || [];
@@ -5706,9 +6128,6 @@
       authorName: role.name
     });
     Store.write(KEYS.tasks, data);
-    if (notify !== false) {
-      sendFeishuNotify(role.name, '新待办', '「' + safeTitle + '」');
-    }
     return true;
   }
 
@@ -5736,7 +6155,7 @@
     return true;
   }
 
-  function createRoleMood(role, at, notify) {
+  function createRoleMood(role, at) {
     const baseText = Math.random() < 0.55 ? rolePick(role, 'notes', '') : '';
     const chat = roleMaybeChat(role);
     const emoji = GLOBAL_EMOJI_POOL[Math.floor(Math.random() * GLOBAL_EMOJI_POOL.length)] || '😌';
@@ -5755,25 +6174,20 @@
     });
     moods[key] = list;
     Store.write(KEYS.moods, moods);
-    if (notify !== false) {
-      const detail = emoji + (baseText ? ' ' + baseText : '') + (chat ? ' 「' + chat + '」' : '');
-      sendFeishuNotify(role.name, '心情记录', detail);
-    }
     return true;
   }
 
-  function performRoleBehavior(role, at, options) {
+  function performRoleBehavior(role, at) {
     const counts = { todos: 0, notes: 0, moods: 0 };
     if (!role || !role.settings) return counts;
-    const notify = !options || options.notify !== false;
     if (Math.random() < Number(role.settings.todoRate || 0)) {
-      if (createRoleTodo(role, at, notify)) counts.todos += 1;
+      if (createRoleTodo(role, at)) counts.todos += 1;
     }
     if (Math.random() < Number(role.settings.noteRate || 0)) {
       if (createRoleNote(role, at)) counts.notes += 1;
     }
     if (Math.random() < Number(role.settings.moodRate || 0)) {
-      if (createRoleMood(role, at, notify)) counts.moods += 1;
+      if (createRoleMood(role, at)) counts.moods += 1;
     }
     return counts;
   }
@@ -5799,30 +6213,6 @@
     return completed;
   }
 
-  function remindIncompleteRoleTasks(now, store) {
-    if (!hasFeishuWebhook()) return 0;
-    const taskData = Store.read(KEYS.tasks, { tasks: [] });
-    const tasks = taskData.tasks || [];
-    let sent = 0;
-    tasks.forEach(function (task) {
-      if (!task.authorId || task.done) return;
-      const role = roleById(task.authorId, store);
-      if (!role) return;
-      const created = Date.parse(task.createdAt || '');
-      if (!Number.isFinite(created)) return;
-      const cooldown = roleCooldownMs(role.settings);
-      if (now.getTime() - created < cooldown) return;
-      const lastReminder = Date.parse(task.reminderAt || '');
-      if (Number.isFinite(lastReminder) && now.getTime() - lastReminder < cooldown) return;
-      task.reminderAt = now.toISOString();
-      task.updatedAt = now.toISOString();
-      sent += 1;
-      sendFeishuNotify(role.name, '提醒您', '待办事项「' + task.title + '」还未完成哦');
-    });
-    if (sent) Store.write(KEYS.tasks, taskData);
-    return sent;
-  }
-
   function softRefreshAfterRoleEngine() {
     if (Modal.isOpen() || noteDetailState.open) return;
     const active = document.activeElement;
@@ -5843,7 +6233,6 @@
 
   function compensateRoleOffline(store, now) {
     const total = { todos: 0, notes: 0, moods: 0, completed: 0 };
-    const byRole = {};
     const lastActive = Date.parse(store.lastActiveTime || '');
     if (!Number.isFinite(lastActive) || now.getTime() - lastActive <= 60000) return total;
     store.roles.forEach(function (role) {
@@ -5852,28 +6241,16 @@
       if (ticks <= 0) return;
       for (let i = 0; i < ticks; i += 1) {
         const at = new Date(now.getTime() - (ticks - i) * cooldown);
-        const counts = performRoleBehavior(role, at, { notify: false });
+        const counts = performRoleBehavior(role, at);
         total.todos += counts.todos;
         total.notes += counts.notes;
         total.moods += counts.moods;
-        if (counts.todos || counts.notes || counts.moods) {
-          if (!byRole[role.id]) byRole[role.id] = { name: role.name, todos: 0, notes: 0, moods: 0 };
-          byRole[role.id].todos += counts.todos;
-          byRole[role.id].notes += counts.notes;
-          byRole[role.id].moods += counts.moods;
-        }
       }
       store.lastTriggers[role.id] = now.toISOString();
     });
     total.completed = checkRoleAutoComplete(now, store);
     store.lastActiveTime = now.toISOString();
     saveRoleStore(store);
-    const summaries = Object.keys(byRole).map(function (roleId) {
-      const item = byRole[roleId];
-      const summary = feishuOfflineSummary(item);
-      return summary ? '【' + item.name + '】' + summary : '';
-    }).filter(Boolean);
-    if (summaries.length) sendFeishuNotify('', '', summaries.join('\n'));
     return total;
   }
 
@@ -5897,8 +6274,6 @@
       });
       const completed = checkRoleAutoComplete(now, store);
       changes += completed;
-      const reminded = remindIncompleteRoleTasks(now, store);
-      changes += reminded;
       store.lastActiveTime = now.toISOString();
       saveRoleStore(store);
       roleEngineState.lastTickAt = now.toISOString();
@@ -5917,7 +6292,6 @@
     const now = new Date();
     const counts = performRoleBehavior(role, now);
     const completed = checkRoleAutoComplete(now, store);
-    remindIncompleteRoleTasks(now, store);
     store.lastTriggers[role.id] = now.toISOString();
     store.lastActiveTime = now.toISOString();
     saveRoleStore(store);
@@ -6061,23 +6435,20 @@
     const notificationLabel = permission === 'granted'
       ? (s.notificationsEnabled ? '已开启桌面通知' : '已授权，但当前关闭')
       : permission === 'denied' ? '浏览器已拒绝通知权限' : permission === 'unsupported' ? '当前浏览器不支持' : '尚未请求权限';
+    const accountBlock = cloudState.user
+      ? '<div class="settings-section"><p class="micro">ACCOUNT · 云端账户</p><div class="row-between" style="margin-top:8px"><span class="modal-copy">' + escapeHTML(cloudState.user.email || '已登录') + '</span><button class="btn btn-sm btn-ghost" type="button" data-action="sign-out">退出登录</button></div><p class="form-hint" style="margin-top:7px">数据已同步到当前账户的 ws_ 表。</p></div>'
+      : '<div class="settings-section"><p class="micro">ACCOUNT · 云端账户</p><div class="row-between" style="margin-top:8px"><span class="modal-copy">当前为本地模式</span><button class="btn btn-sm btn-ghost" type="button" data-action="open-auth">登录并同步</button></div><p class="form-hint" style="margin-top:7px">登录后会从 Supabase 拉取当前账户的 ws_ 数据。</p></div>';
     Modal.open({
       eyebrow: 'PREFERENCES',
       title: '设置与偏好',
       wide: true,
       body:
         '<div class="settings-section"><p class="micro">APPEARANCE · 皮肤</p><div class="theme-options settings-themes">' + themeOptionsHTML() + '</div><p class="form-hint" style="margin-top:8px">只改变 CSS 变量；刷新或换设备后仍会记住当前皮肤。</p></div>' +
+        accountBlock +
         '<div class="settings-section"><p class="micro">REMINDERS · 提醒</p><div class="row-between" style="margin-top:8px"><span class="modal-copy">桌面通知：<span id="settings-notification-status">' + escapeHTML(notificationLabel) + '</span></span><button class="btn btn-sm btn-ghost" type="button" data-action="toggle-notifications">' + ic('bell') + ' 管理通知</button></div><p class="form-hint" style="margin-top:7px">页面内提醒始终可用；桌面通知需要浏览器授权。纯前端页面关闭后无法后台计时。</p></div>' +
-        '<div class="settings-section"><p class="micro">FEISHU · 飞书通知</p>' +
-          '<label class="form-label" for="settings-feishu-webhook">自定义机器人 Webhook URL</label>' +
-          '<input class="form-input feishu-webhook-input" id="settings-feishu-webhook" type="url" autocomplete="off" spellcheck="false" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="' + escapeHTML(s.feishuWebhook || '') + '">' +
-          '<p class="form-hint" style="margin-top:7px">在飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 Webhook。角色自主生成待办/心情、提醒未完成任务时会自动发送；离线补生成的内容会合并为一条汇总。</p>' +
-          '<div class="feishu-actions"><button class="btn btn-sm btn-accent" type="button" data-action="save-feishu">' + ic('check') + ' 保存 Webhook</button><button class="btn btn-sm btn-ghost" type="button" data-action="test-feishu">' + ic('bell') + ' 发送测试</button></div>' +
-          '<p class="form-hint feishu-status' + (s.feishuWebhook ? ' is-ok' : ' is-muted') + '" id="settings-feishu-status">' + (s.feishuWebhook ? '已配置 Webhook。角色触发时会自动发送通知。' : '尚未配置 Webhook，角色只在本地生成内容。') + '</p>' +
-        '</div>' +
-        '<div class="settings-section"><p class="micro">DATA · 数据</p><div class="backup-actions" style="grid-template-columns:1fr 1fr;max-width:320px;margin-top:9px"><button class="mini-btn" type="button" data-action="export-backup">' + ic('download') + ' 导出全部 JSON</button><button class="mini-btn" type="button" data-action="import-backup">' + ic('upload') + ' 导入恢复</button></div><p class="form-hint" id="settings-storage" style="margin-top:8px">正在统计…</p><p class="form-hint" style="margin-top:8px">备份包含结构化数据、灵感板图片与画室快照（Base64）。文件可能较大，请妥善保存。</p></div>' +
+        '<div class="settings-section"><p class="micro">DATA · 数据</p><div class="backup-actions" style="grid-template-columns:1fr 1fr;max-width:420px;margin-top:9px"><button class="mini-btn" type="button" data-action="export-backup">' + ic('download') + ' 导出全部 JSON</button><button class="mini-btn" type="button" data-action="import-backup">' + ic('upload') + ' 导入恢复</button></div><div class="backup-actions" style="grid-template-columns:1fr;max-width:420px;margin-top:6px"><button class="mini-btn is-danger" type="button" data-action="clear-cloud-data">' + ic('trash') + ' 清空我的云端数据</button></div><p class="form-hint" id="settings-storage" style="margin-top:8px">正在统计…</p><p class="form-hint" style="margin-top:8px">备份包含结构化数据、灵感板图片与画室快照（Base64）。文件可能较大，请妥善保存。</p></div>' +
         '<div class="settings-section"><p class="micro">APP · 桌面应用</p><div class="row-between" style="margin-top:8px"><span class="modal-copy">Yvonne\'s Studio 可安装为独立窗口应用。</span><button class="btn btn-sm btn-ghost" type="button" data-action="install-app">' + ic('download') + ' 安装到桌面</button></div><p class="form-hint" style="margin-top:7px">需要 Chrome / Edge 通过 HTTPS 或 localhost 打开；直接双击 file:// 打开时，浏览器通常不允许安装或注册 Service Worker。</p></div>' +
-        '<div class="settings-section"><p class="micro">ABOUT</p><p class="modal-copy" style="margin-top:7px">' + escapeHTML(APP.name) + ' · ' + escapeHTML(APP.subtitle) + '<br>纯前端 · 本地存储 · 无账号 · 无后端<br><span class="mono" style="font-size:8.5px">schema v' + escapeHTML(String(APP.schemaVersion)) + ' · ' + escapeHTML(APP.storagePrefix) + '</span></p></div>',
+        '<div class="settings-section"><p class="micro">ABOUT</p><p class="modal-copy" style="margin-top:7px">' + escapeHTML(APP.name) + ' · ' + escapeHTML(APP.subtitle) + '<br>Supabase 云端账户 · 数据按用户隔离<br><span class="mono" style="font-size:8.5px">schema v' + escapeHTML(String(APP.schemaVersion)) + ' · ' + escapeHTML(APP.storagePrefix) + '</span></p></div>',
       footer: '<button class="btn btn-ghost" type="button" data-modal-close="1">关闭</button>',
       onMount: function () {
         updateStorageNote();
@@ -6106,6 +6477,10 @@
   async function exportBackup() {
     try {
       toast('正在打包全部数据…', 'ok', 2600);
+      if (cloudIsActive()) {
+        if (cloudState.pending.size) await flushCloudQueue();
+        await cloudSnapshotForBackup();
+      }
       const data = {};
       DATA_KEYS.forEach(function (key) {
         data[key] = Store.read(key, null);
@@ -6185,6 +6560,7 @@
     });
     if (!ok) return;
     try {
+      cloudState.hydrating = true;
       DATA_KEYS.forEach(function (key) {
         if (Object.prototype.hasOwnProperty.call(payload.data, key) && payload.data[key] != null) {
           Store.write(key, payload.data[key], { silent: true });
@@ -6209,9 +6585,17 @@
       if (payload.sketch && payload.sketch.dataUrl) {
         try { await SketchStore.save(dataURLToBlob(payload.sketch.dataUrl)); } catch (err) { /* noop */ }
       }
+      cloudState.hydrating = false;
+      if (cloudIsActive()) {
+        await pushAllCloud();
+        CLOUD_SYNC_KEYS.forEach(function (key) {
+          cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
+        });
+      }
       toast('数据已恢复，正在刷新…', 'ok', 1800);
       setTimeout(function () { window.location.reload(); }, 900);
     } catch (err) {
+      cloudState.hydrating = false;
       toast('导入失败：' + err.message, 'error', 5600);
     }
   }
@@ -6483,8 +6867,9 @@
         case 'export-backup': exportBackup(); break;
         case 'import-backup': triggerImport(); break;
         case 'open-settings': openSettings(); break;
-        case 'save-feishu': saveFeishuWebhook(); break;
-        case 'test-feishu': testFeishuNotify(); break;
+        case 'sign-out': signOutCloud(); break;
+        case 'open-auth': openAuthGate(); break;
+        case 'clear-cloud-data': clearCloudData(); break;
         case 'install-app': installApp(); break;
         default: break;
       }
@@ -6822,6 +7207,7 @@
     AppState.booted = true;
     document.body.classList.add('is-ready');
     document.body.classList.toggle('gsap-ready', hasGSAP() && !prefersReducedMotion());
+    initCloudAuth();
   }
 
   if (document.readyState === 'loading') {
