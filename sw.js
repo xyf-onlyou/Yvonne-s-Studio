@@ -1,5 +1,5 @@
 /* Yvonne's Studio — offline shell service worker */
-const CACHE_NAME = 'yvonne-studio-v2';
+const CACHE_NAME = 'yvonne-studio-v3';
 const urlsToCache = [
   './',
   './index.html',

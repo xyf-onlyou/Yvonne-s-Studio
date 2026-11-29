@@ -107,6 +107,8 @@
     KEYS.trend
   ];
 
+  const LOCAL_MODE_KEY = APP.storagePrefix + '.auth-local';
+
   const DB_NAME = APP.storagePrefix + '.assets';
   const DB_VERSION = 1;
   const STORE_IMAGES = 'images';
@@ -481,17 +483,54 @@
     el.className = 'auth-message' + (tone ? ' is-' + tone : '');
   }
 
-  function showAuthGate(show) {
+  function hasLocalMode() {
+    try {
+      return localStorage.getItem(LOCAL_MODE_KEY) === '1';
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function setLocalMode() {
+    try {
+      localStorage.setItem(LOCAL_MODE_KEY, '1');
+    } catch (err) { /* noop */ }
+  }
+
+  function clearLocalMode() {
+    try {
+      localStorage.removeItem(LOCAL_MODE_KEY);
+    } catch (err) { /* noop */ }
+  }
+
+  function showLoginScreen() {
     const gate = $('#auth-gate');
     if (!gate) return;
-    gate.hidden = !show;
-    document.body.classList.toggle('auth-locked', show);
-    if (show) {
-      setTimeout(function () {
-        const email = $('#auth-email');
-        if (email && !email.value) email.focus();
-      }, 80);
-    }
+    gate.hidden = false;
+    gate.style.display = 'grid';
+    gate.classList.add('is-active');
+    gate.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('auth-locked');
+    setTimeout(function () {
+      const email = $('#auth-email');
+      if (email && !email.value) email.focus();
+    }, 80);
+  }
+
+  function hideLoginScreen() {
+    const gate = $('#auth-gate');
+    if (!gate) return;
+    gate.classList.remove('is-active');
+    gate.hidden = true;
+    gate.style.display = 'none';
+    gate.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('auth-locked');
+  }
+
+  // 兼容旧调用；所有显示/隐藏最终走上面两个函数。
+  function showAuthGate(show) {
+    if (show) showLoginScreen();
+    else hideLoginScreen();
   }
 
   function cloudRowKey(content) {
@@ -766,30 +805,37 @@
   }
 
   async function handleCloudSession(session) {
-    if (cloudState.disabled) return;
     if (session && session.user) {
       const uid = session.user.id;
-      if (cloudState.userId === uid && cloudState.ready) {
-        showAuthGate(false);
-        return;
-      }
+      const sameUser = cloudState.userId === uid && cloudState.ready;
+      cloudState.disabled = false;
+      clearLocalMode();
       cloudState.user = session.user;
       cloudState.userId = uid;
+      hideLoginScreen();
+      if (sameUser) return;
       cloudState.ready = false;
       setAuthMessage('正在从云端同步数据…');
       try {
         await pullCloudData();
-        showAuthGate(false);
+        hideLoginScreen();
       } catch (err) {
         console.warn('云端初始化失败：', err);
-        setAuthMessage('云端同步失败：' + (err.message || '请检查 Supabase 配置和 SQL 是否已执行。'), 'error');
-        showAuthGate(true);
+        toast('云端同步失败，已保留本地缓存：' + (err.message || '请检查 SQL / 网络'), 'warn', 5600);
       }
     } else {
+      if (hasLocalMode()) {
+        cloudState.disabled = true;
+        cloudState.user = null;
+        cloudState.userId = null;
+        cloudState.ready = false;
+        hideLoginScreen();
+        return;
+      }
       cloudState.user = null;
       cloudState.userId = null;
       cloudState.ready = false;
-      showAuthGate(true);
+      showLoginScreen();
       setAuthMessage('请登录后使用云端工作台。');
     }
   }
@@ -800,12 +846,20 @@
     const localBtn = $('#auth-local-btn');
     const loginBtn = $('#auth-login-btn');
 
+    if (hasLocalMode()) hideLoginScreen();
+
     if (!sb) {
-      setAuthMessage('Supabase SDK 加载失败，请检查网络或 CDN。仍可使用本地模式。', 'error');
-      showAuthGate(true);
-      if (localBtn) localBtn.addEventListener('click', function () {
+      if (hasLocalMode()) {
         cloudState.disabled = true;
-        showAuthGate(false);
+        hideLoginScreen();
+        return;
+      }
+      setAuthMessage('Supabase SDK 加载失败，请检查网络或 CDN。仍可使用本地模式。', 'error');
+      showLoginScreen();
+      if (localBtn) localBtn.addEventListener('click', function () {
+        setLocalMode();
+        cloudState.disabled = true;
+        hideLoginScreen();
         toast('已进入本地模式；云端同步未启用。', 'warn', 3600);
       });
       return;
@@ -828,7 +882,14 @@
           setAuthMessage('登录失败：' + result.error.message, 'error');
           return;
         }
-        setAuthMessage('登录成功，正在同步…', 'ok');
+        // 鉴权成功立即隐藏登录层，再拉取云端数据。
+        hideLoginScreen();
+        if (result.data && result.data.session) {
+          handleCloudSession(result.data.session);
+        } else {
+          showLoginScreen();
+          setAuthMessage('登录成功，但未返回 Session，请刷新页面重试。', 'error');
+        }
       });
     }
 
@@ -847,7 +908,8 @@
           return;
         }
         if (result.data && result.data.session) {
-          setAuthMessage('注册成功，正在同步…', 'ok');
+          hideLoginScreen();
+          handleCloudSession(result.data.session);
         } else {
           setAuthMessage('注册成功，请先到邮箱完成验证，再回来登录。', 'ok');
         }
@@ -856,16 +918,22 @@
 
     if (localBtn) {
       localBtn.addEventListener('click', function () {
+        setLocalMode();
         cloudState.disabled = true;
-        showAuthGate(false);
+        hideLoginScreen();
         toast('已进入本地模式；之后可在设置中重新登录并同步。', 'warn', 3600);
       });
     }
 
     sb.auth.getSession().then(function (result) {
       if (result.error) {
+        if (hasLocalMode()) {
+          cloudState.disabled = true;
+          hideLoginScreen();
+          return;
+        }
         setAuthMessage('读取登录状态失败：' + result.error.message, 'error');
-        showAuthGate(true);
+        showLoginScreen();
         return;
       }
       handleCloudSession(result.data ? result.data.session : null);
@@ -873,14 +941,17 @@
 
     sb.auth.onAuthStateChange(function (event, session) {
       if (event === 'SIGNED_OUT') {
+        clearLocalMode();
+        cloudState.disabled = false;
         cloudState.user = null;
         cloudState.userId = null;
         cloudState.ready = false;
-        showAuthGate(true);
+        showLoginScreen();
         setAuthMessage('已退出登录。', 'muted');
         return;
       }
       if (session && session.user) {
+        hideLoginScreen();
         setTimeout(function () { handleCloudSession(session); }, 0);
       }
     });
@@ -888,11 +959,13 @@
 
   async function signOutCloud() {
     if (!sb) return;
+    clearLocalMode();
     await sb.auth.signOut();
+    cloudState.disabled = false;
     cloudState.user = null;
     cloudState.userId = null;
     cloudState.ready = false;
-    showAuthGate(true);
+    showLoginScreen();
     setAuthMessage('已退出登录。', 'muted');
   }
 
@@ -902,7 +975,8 @@
       return;
     }
     cloudState.disabled = false;
-    showAuthGate(true);
+    clearLocalMode();
+    showLoginScreen();
     setAuthMessage('登录后会从云端同步你的 ws_ 数据。');
     sb.auth.getSession().then(function (result) {
       if (result.data && result.data.session) handleCloudSession(result.data.session);

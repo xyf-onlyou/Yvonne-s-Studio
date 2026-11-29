@@ -28,6 +28,80 @@
   <link rel="icon" type="image/png" sizes="512x512" href="icon.png">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="stylesheet" href="styles.css">
+  <style id="auth-critical-css">
+    body.auth-locked { overflow: hidden !important; }
+    body.auth-locked .app-shell {
+      filter: blur(10px);
+      pointer-events: none !important;
+      user-select: none;
+    }
+    .auth-gate {
+      position: fixed !important;
+      inset: 0 !important;
+      z-index: 9999 !important;
+      display: grid !important;
+      place-items: center !important;
+      padding: 20px !important;
+      background: rgba(31, 22, 20, 0.56) !important;
+      backdrop-filter: blur(14px) !important;
+      -webkit-backdrop-filter: blur(14px) !important;
+      box-sizing: border-box !important;
+    }
+    .auth-gate[hidden] { display: none !important; }
+    .auth-gate *, .auth-card * { box-sizing: border-box; }
+    .auth-card {
+      position: relative !important;
+      width: min(440px, calc(100vw - 32px)) !important;
+      max-width: 440px !important;
+      max-height: calc(100dvh - 40px) !important;
+      margin: 0 auto !important;
+      padding: 30px 28px 24px !important;
+      border: 1px solid rgba(255, 255, 255, 0.46) !important;
+      border-radius: 18px !important;
+      background: var(--card-strong, #f7ece8) !important;
+      box-shadow: 0 28px 80px rgba(20, 12, 10, 0.32) !important;
+      overflow: auto !important;
+      text-align: left !important;
+    }
+    .auth-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-image: var(--paper-tex);
+      background-size: 320px auto;
+      opacity: 0.2;
+      mix-blend-mode: multiply;
+    }
+    .auth-card > * { position: relative; z-index: 1; }
+    .auth-form {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 7px !important;
+      margin-top: 18px !important;
+    }
+    .auth-form .form-label { margin-top: 3px; }
+    .auth-form .form-input {
+      display: block !important;
+      width: 100% !important;
+      min-height: 38px !important;
+    }
+    .auth-actions {
+      display: flex !important;
+      gap: 8px !important;
+      margin-top: 10px !important;
+    }
+    .auth-actions .btn { flex: 1; }
+    .auth-local {
+      display: inline-block;
+      margin-top: 10px !important;
+      padding: 0 !important;
+      color: var(--ink-faint) !important;
+      font-size: 10px !important;
+      text-decoration: underline !important;
+      text-underline-offset: 3px;
+    }
+  </style>
 </head>
 <body class="auth-locked">
   <a class="skip-link" href="#view-scroll">跳到主内容</a>
