@@ -1,0 +1,30 @@
+-- ============================================================================
+-- Yvonne's Studio · soft delete migration
+-- 在已有 ws_ 四表上执行。之后前端删除一律 UPDATE is_deleted = true。
+-- ============================================================================
+
+alter table public.ws_todos
+  add column if not exists is_deleted boolean not null default false;
+alter table public.ws_moods
+  add column if not exists is_deleted boolean not null default false;
+alter table public.ws_notes
+  add column if not exists is_deleted boolean not null default false;
+alter table public.ws_roles
+  add column if not exists is_deleted boolean not null default false;
+
+create index if not exists ws_todos_user_deleted_idx
+  on public.ws_todos (user_id, is_deleted);
+create index if not exists ws_moods_user_deleted_idx
+  on public.ws_moods (user_id, is_deleted);
+create index if not exists ws_notes_user_deleted_idx
+  on public.ws_notes (user_id, is_deleted);
+create index if not exists ws_roles_user_deleted_idx
+  on public.ws_roles (user_id, is_deleted);
+
+-- 强制软删除：前端登录用户不再拥有 DELETE 权限。
+revoke delete on public.ws_todos from authenticated;
+revoke delete on public.ws_moods from authenticated;
+revoke delete on public.ws_notes from authenticated;
+revoke delete on public.ws_roles from authenticated;
+
+-- 前端查询条件：.eq('user_id', uid).eq('is_deleted', false)

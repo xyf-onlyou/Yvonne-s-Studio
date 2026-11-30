@@ -459,6 +459,7 @@
      - 所有写操作先本地渲染，再 debounce 推送
      ========================================================================== */
   const CLOUD_SYNC_KEYS = [KEYS.tasks, KEYS.notes, KEYS.moods, KEYS.roles];
+  const CLOUD_DELETED_KEY = APP.storagePrefix + '.cloud-deleted';
   const cloudState = {
     user: null,
     userId: null,
@@ -469,8 +470,42 @@
     pending: new Set(),
     timer: null,
     snapshots: {},
+    deleted: loadCloudDeleted(),
     disabled: false
   };
+
+  function loadCloudDeleted() {
+    try {
+      const value = JSON.parse(localStorage.getItem(CLOUD_DELETED_KEY) || '{}');
+      return value && typeof value === 'object' ? value : {};
+    } catch (err) {
+      return {};
+    }
+  }
+
+  function saveCloudDeleted() {
+    try {
+      localStorage.setItem(CLOUD_DELETED_KEY, JSON.stringify(cloudState.deleted));
+    } catch (err) { /* noop */ }
+  }
+
+  function cloudTableForKey(key) {
+    if (key === KEYS.tasks) return CLOUD_TABLE_NAMES.todos;
+    if (key === KEYS.notes) return CLOUD_TABLE_NAMES.notes;
+    if (key === KEYS.moods) return CLOUD_TABLE_NAMES.moods;
+    return '';
+  }
+
+  function markCloudDeleted(key, id) {
+    const table = cloudTableForKey(key);
+    if (!table || !id) return;
+    if (!Array.isArray(cloudState.deleted[table])) cloudState.deleted[table] = [];
+    if (cloudState.deleted[table].indexOf(String(id)) < 0) {
+      cloudState.deleted[table].push(String(id));
+      saveCloudDeleted();
+    }
+    if (cloudIsActive() && cloudState.ready) queueCloudSync(key);
+  }
 
   function cloudIsActive() {
     return !!(sb && cloudState.user && !cloudState.disabled);
@@ -575,49 +610,77 @@
     return [];
   }
 
-  async function cloudFetchRows(table, columns) {
+  async function cloudFetchRows(table, columns, includeDeleted) {
     if (!cloudIsActive()) return [];
-    const result = await sb.from(table).select(columns).eq('user_id', cloudState.userId);
+    let query = sb.from(table).select(columns).eq('user_id', cloudState.userId);
+    if (!includeDeleted) query = query.eq('is_deleted', false);
+    const result = await query;
     if (result.error) throw result.error;
     return result.data || [];
   }
 
-  async function syncCloudRows(table, desired) {
+  async function cloudHasAnyRows() {
+    if (!cloudIsActive()) return false;
+    const tables = [CLOUD_TABLE_NAMES.todos, CLOUD_TABLE_NAMES.notes, CLOUD_TABLE_NAMES.moods, CLOUD_TABLE_NAMES.roles];
+    for (let i = 0; i < tables.length; i += 1) {
+      const result = await sb.from(tables[i]).select('id').eq('user_id', cloudState.userId).limit(1);
+      if (result.error) throw result.error;
+      if (result.data && result.data.length) return true;
+    }
+    return false;
+  }
+
+  async function syncCloudRows(table, desired, deletedIds, replaceAll) {
     if (!cloudIsActive()) return;
-    const rows = await cloudFetchRows(table, 'id, content');
+    const rows = await cloudFetchRows(table, 'id, content, is_deleted', true);
     const byKey = new Map();
     rows.forEach(function (row) {
       const key = cloudRowKey(row.content);
       if (key) byKey.set(key, row);
     });
     const desiredKeys = new Set(desired.map(function (item) { return item.key; }));
+    const deleteSet = new Set((deletedIds || []).map(String));
 
     for (let i = 0; i < desired.length; i += 1) {
       const item = desired[i];
       const current = byKey.get(item.key);
+      if (current && current.is_deleted && !replaceAll) {
+        // 云端已被另一台设备软删除；本地旧副本不能把它复活。
+        continue;
+      }
       if (current) {
         const update = await sb.from(table)
-          .update({ content: item.content, updated_at: new Date().toISOString() })
+          .update({
+            content: item.content,
+            is_deleted: false,
+            updated_at: new Date().toISOString()
+          })
           .eq('id', current.id)
           .eq('user_id', cloudState.userId);
         if (update.error) throw update.error;
       } else {
         const insert = await sb.from(table).insert({
           user_id: cloudState.userId,
-          content: item.content
+          content: item.content,
+          is_deleted: false
         });
         if (insert.error) throw insert.error;
       }
     }
 
-    const stale = rows.filter(function (row) {
+    // 只对明确的删除操作做软删除；绝不因为本地为空就清空云端。
+    // replaceAll 只用于“导入备份覆盖”，属于用户明确确认的覆盖操作。
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
       const key = cloudRowKey(row.content);
-      return !desiredKeys.has(key);
-    }).map(function (row) { return row.id; });
-
-    if (stale.length) {
-      const deletion = await sb.from(table).delete().in('id', stale).eq('user_id', cloudState.userId);
-      if (deletion.error) throw deletion.error;
+      if (desiredKeys.has(key)) continue;
+      const shouldDelete = deleteSet.has(key) || replaceAll === true;
+      if (!shouldDelete || row.is_deleted) continue;
+      const softDelete = await sb.from(table)
+        .update({ is_deleted: true, updated_at: new Date().toISOString() })
+        .eq('id', row.id)
+        .eq('user_id', cloudState.userId);
+      if (softDelete.error) throw softDelete.error;
     }
   }
 
@@ -625,33 +688,34 @@
     if (!cloudIsActive()) return;
     const roleStore = Store.read(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} });
     const result = await sb.from(CLOUD_TABLE_NAMES.roles)
-      .select('id, data')
+      .select('id, data, is_deleted')
       .eq('user_id', cloudState.userId);
     if (result.error) throw result.error;
     const rows = result.data || [];
     if (rows[0]) {
       const update = await sb.from(CLOUD_TABLE_NAMES.roles)
-        .update({ data: roleStore, updated_at: new Date().toISOString() })
+        .update({ data: roleStore, is_deleted: false, updated_at: new Date().toISOString() })
         .eq('id', rows[0].id)
         .eq('user_id', cloudState.userId);
       if (update.error) throw update.error;
-      if (rows.length > 1) {
-        const deletion = await sb.from(CLOUD_TABLE_NAMES.roles)
-          .delete()
-          .in('id', rows.slice(1).map(function (row) { return row.id; }))
+      for (let i = 1; i < rows.length; i += 1) {
+        const softDelete = await sb.from(CLOUD_TABLE_NAMES.roles)
+          .update({ is_deleted: true, updated_at: new Date().toISOString() })
+          .eq('id', rows[i].id)
           .eq('user_id', cloudState.userId);
-        if (deletion.error) throw deletion.error;
+        if (softDelete.error) throw softDelete.error;
       }
     } else {
       const insert = await sb.from(CLOUD_TABLE_NAMES.roles).insert({
         user_id: cloudState.userId,
-        data: roleStore
+        data: roleStore,
+        is_deleted: false
       });
       if (insert.error) throw insert.error;
     }
   }
 
-  async function pushCloudKey(key) {
+  async function pushCloudKey(key, options) {
     if (!cloudIsActive()) return;
     if (key === KEYS.roles) {
       await syncCloudRoles();
@@ -661,13 +725,26 @@
       : key === KEYS.notes ? CLOUD_TABLE_NAMES.notes
       : key === KEYS.moods ? CLOUD_TABLE_NAMES.moods : '';
     if (!table) return;
-    await syncCloudRows(table, cloudDesiredRows(key));
+    const deleted = (cloudState.deleted[table] || []).slice();
+    await syncCloudRows(
+      table,
+      cloudDesiredRows(key),
+      deleted,
+      !!(options && options.replace)
+    );
+    if (deleted.length) {
+      const remaining = (cloudState.deleted[table] || []).filter(function (id) {
+        return deleted.indexOf(id) < 0;
+      });
+      cloudState.deleted[table] = remaining;
+      saveCloudDeleted();
+    }
   }
 
-  async function pushAllCloud() {
+  async function pushAllCloud(options) {
     if (!cloudIsActive()) return;
     for (let i = 0; i < CLOUD_SYNC_KEYS.length; i += 1) {
-      await pushCloudKey(CLOUD_SYNC_KEYS[i]);
+      await pushCloudKey(CLOUD_SYNC_KEYS[i], options);
     }
   }
 
@@ -708,7 +785,7 @@
   }
 
   function queueCloudSync(key) {
-    if (!cloudIsActive() || cloudState.hydrating) return;
+    if (!cloudIsActive() || !cloudState.ready || cloudState.hydrating) return;
     if (CLOUD_SYNC_KEYS.indexOf(key) < 0) return;
     cloudState.pending.add(key);
     if (cloudState.timer) clearTimeout(cloudState.timer);
@@ -731,8 +808,18 @@
       cloudState.hydrating = true;
       try {
         if (empty) {
-          cloudState.ready = true;
-          await pushAllCloud();
+          const hasAnyRows = await cloudHasAnyRows();
+          if (hasAnyRows) {
+            // 之前主动清空过：保留“空”，绝不把本地种子数据重新写回云端。
+            Store.write(KEYS.tasks, { categories: [], tasks: [] }, { silent: true });
+            Store.write(KEYS.notes, [], { silent: true });
+            Store.write(KEYS.moods, {}, { silent: true });
+            Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
+          } else {
+            // 全新账户：只在这种情况下上传本地初始数据。
+            cloudState.ready = true;
+            await pushAllCloud();
+          }
         } else {
           if (todoRows.length) {
             const taskData = { categories: [], tasks: [] };
@@ -773,6 +860,7 @@
             Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
           }
         }
+        applyCloudTombstonesToLocal();
         cloudState.ready = true;
         CLOUD_SYNC_KEYS.forEach(function (key) {
           cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
@@ -780,6 +868,16 @@
       } finally {
         cloudState.hydrating = false;
       }
+
+      // 登录前/离线时留下的明确删除操作，在拉取完成后补发软删除。
+      CLOUD_SYNC_KEYS.forEach(function (key) {
+        const table = key === KEYS.tasks ? CLOUD_TABLE_NAMES.todos
+          : key === KEYS.notes ? CLOUD_TABLE_NAMES.notes
+          : key === KEYS.moods ? CLOUD_TABLE_NAMES.moods : '';
+        if (table && Array.isArray(cloudState.deleted[table]) && cloudState.deleted[table].length) {
+          queueCloudSync(key);
+        }
+      });
 
       if (!opts.silent && AppState.booted) {
         renderCurrentView();
@@ -990,8 +1088,8 @@
     }
     const ok = await confirmDialog({
       title: '清空云端数据？',
-      message: '只会删除当前登录用户的 ws_todos / ws_moods / ws_notes / ws_roles 数据。',
-      detail: '其他 Supabase 表和信封网站的数据不会受影响。此操作不可撤销。',
+      message: '会把当前登录用户的 ws_todos / ws_moods / ws_notes / ws_roles 标记为已删除（软删除）。',
+      detail: '其他 Supabase 表和信封网站的数据不会受影响。刷新后这些数据也不会重新出现。',
       confirmText: '清空我的云端数据',
       danger: true
     });
@@ -999,7 +1097,9 @@
     try {
       const tables = Object.keys(CLOUD_TABLE_NAMES).map(function (key) { return CLOUD_TABLE_NAMES[key]; });
       for (let i = 0; i < tables.length; i += 1) {
-        const result = await sb.from(tables[i]).delete().eq('user_id', cloudState.userId);
+        const result = await sb.from(tables[i])
+          .update({ is_deleted: true, updated_at: new Date().toISOString() })
+          .eq('user_id', cloudState.userId);
         if (result.error) throw result.error;
       }
       cloudState.hydrating = true;
@@ -1008,6 +1108,8 @@
       Store.write(KEYS.moods, {}, { silent: true });
       Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
       cloudState.hydrating = false;
+      cloudState.deleted = {};
+      saveCloudDeleted();
       CLOUD_SYNC_KEYS.forEach(function (key) {
         cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
       });
@@ -1027,6 +1129,51 @@
       out[key] = Store.read(key, null);
     });
     return out;
+  }
+
+  async function cloudContentExists(table, match) {
+    if (!cloudIsActive()) return false;
+    try {
+      const result = await sb.from(table)
+        .select('id')
+        .eq('user_id', cloudState.userId)
+        .eq('is_deleted', false)
+        .contains('content', match)
+        .limit(1);
+      if (result.error) throw result.error;
+      return !!(result.data && result.data.length);
+    } catch (err) {
+      console.warn('云端重复检查失败，继续本地生成：', err);
+      return false;
+    }
+  }
+
+  function applyCloudTombstonesToLocal() {
+    const deletedNotes = cloudState.deleted[CLOUD_TABLE_NAMES.notes] || [];
+    const deletedTasks = cloudState.deleted[CLOUD_TABLE_NAMES.todos] || [];
+    const deletedMoods = cloudState.deleted[CLOUD_TABLE_NAMES.moods] || [];
+    if (deletedNotes.length) {
+      const notes = Store.read(KEYS.notes, []).filter(function (note) {
+        return deletedNotes.indexOf(String(note.id)) < 0;
+      });
+      Store.write(KEYS.notes, notes, { silent: true });
+    }
+    if (deletedTasks.length) {
+      const tasks = Store.read(KEYS.tasks, { categories: [], tasks: [] });
+      tasks.tasks = (tasks.tasks || []).filter(function (task) {
+        return deletedTasks.indexOf(String(task.id)) < 0;
+      });
+      Store.write(KEYS.tasks, tasks, { silent: true });
+    }
+    if (deletedMoods.length) {
+      const moods = Store.read(KEYS.moods, {});
+      Object.keys(moods).forEach(function (date) {
+        moods[date] = (moods[date] || []).filter(function (mood) {
+          return deletedMoods.indexOf(String(mood.id)) < 0;
+        });
+      });
+      Store.write(KEYS.moods, moods, { silent: true });
+    }
   }
 
   const scheduleStorageNote = debounce(function () {
@@ -1660,6 +1807,8 @@
     sceneIndex: 0,
     sceneTween: null
   };
+
+  let noteDragState = null;
 
   const moodlogState = {
     selectedDate: todayKey(),
@@ -3157,6 +3306,7 @@
             }).then(function (ok) {
               if (!ok) return;
               const list = Store.read(KEYS.tasks, { categories: [], tasks: [] });
+              markCloudDeleted(KEYS.tasks, task.id);
               list.tasks = list.tasks.filter(function (t) { return t.id !== task.id; });
               Store.write(KEYS.tasks, list);
               renderPlan();
@@ -5277,29 +5427,43 @@
       const maxY = Math.max(0, innerHeight - size.h - pad * 2);
       let left;
       let top;
-      const stored = note && Number.isFinite(Number(note.xPct)) && Number.isFinite(Number(note.yPct)) && (Number(note.xPct) > 0.01 || Number(note.yPct) > 0.01);
+      const collides = function (candidateLeft, candidateTop) {
+        return placed.some(function (rect) {
+          return !(candidateLeft + size.w + gap < rect.x ||
+            candidateLeft > rect.x + rect.w + gap ||
+            candidateTop + size.h + gap < rect.y ||
+            candidateTop > rect.y + rect.h + gap);
+        });
+      };
+      let stored = note && Number.isFinite(Number(note.xPct)) && Number.isFinite(Number(note.yPct)) &&
+        (Number(note.xPct) > 0.01 || Number(note.yPct) > 0.01);
       if (stored) {
         left = pad + (clamp(Number(note.xPct), 0, 100) / 100) * maxX;
         top = pad + (clamp(Number(note.yPct), 0, 100) / 100) * maxY;
-      } else {
+        // 用户手动拖拽过的位置以用户为准；旧数据里重叠的自动坐标才重新避让。
+        if (!note.positionManual && collides(left, top)) stored = false;
+      }
+      if (!stored) {
         let candidate = null;
         for (let attempt = 0; attempt < 50; attempt += 1) {
           const tryLeft = pad + Math.random() * maxX;
           const tryTop = pad + Math.random() * maxY;
-          const overlaps = placed.some(function (rect) {
-            return !(tryLeft + size.w + gap < rect.x || tryLeft > rect.x + rect.w + gap ||
-              tryTop + size.h + gap < rect.y || tryTop > rect.y + rect.h + gap);
-          });
-          if (!overlaps) {
+          if (!collides(tryLeft, tryTop)) {
             candidate = { left: tryLeft, top: tryTop };
             break;
           }
         }
         if (!candidate) {
-          candidate = {
-            left: pad + (index % columns) * ((maxX || 0) / columns),
-            top: pad + Math.floor(index / columns) * (maxHeight + gap)
-          };
+          // 50 次仍失败时按网格兜底，并继续寻找第一个不重叠格。
+          for (let i = 0; i < columns * Math.max(1, rows); i += 1) {
+            const gx = pad + (i % columns) * ((maxX || 0) / Math.max(1, columns));
+            const gy = pad + Math.floor(i / columns) * (maxHeight + gap);
+            if (gy <= maxY + pad && !collides(gx, gy)) {
+              candidate = { left: gx, top: gy };
+              break;
+            }
+          }
+          if (!candidate) candidate = { left: pad, top: pad };
         }
         left = candidate.left;
         top = candidate.top;
@@ -5321,6 +5485,96 @@
       }
     });
     if (changed && persist && dataNotes) Store.write(KEYS.notes, dataNotes, { silent: true });
+  }
+
+  function saveNotePosition(noteId, left, top) {
+    const notes = Store.read(KEYS.notes, []);
+    const note = notes.find(function (item) { return item.id === noteId; });
+    const inner = $('#note-wall-inner');
+    const node = document.getElementById('note-' + noteId);
+    if (!note || !inner || !node) return;
+    const maxX = Math.max(1, inner.clientWidth - node.offsetWidth);
+    const maxY = Math.max(1, inner.clientHeight - node.offsetHeight);
+    note.xPct = clamp(((left - 4) / maxX) * 100, 0, 100);
+    note.yPct = clamp(((top - 4) / maxY) * 100, 0, 100);
+    note.positionManual = true;
+    Store.write(KEYS.notes, notes, { silent: true });
+  }
+
+  function beginNoteDrag(event) {
+    if (!event || event.button !== 0) return;
+    const node = event.target.closest ? event.target.closest('.sticky-note') : null;
+    if (!node || !node.closest('#note-wall')) return;
+    if (event.target.closest('button, input, textarea, a, .sticky-btn')) return;
+    const inner = $('#note-wall-inner');
+    if (!inner) return;
+
+    const left = parseFloat(node.style.left) || node.offsetLeft || 0;
+    const top = parseFloat(node.style.top) || node.offsetTop || 0;
+    noteDragState = {
+      node: node,
+      noteId: node.getAttribute('data-note-id'),
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft: left,
+      startTop: top,
+      moved: false,
+      maxX: Math.max(4, inner.clientWidth - node.offsetWidth),
+      maxY: Math.max(4, inner.clientHeight - node.offsetHeight)
+    };
+    node.classList.add('is-dragging');
+    node.style.zIndex = '9999';
+    try {
+      node.setPointerCapture(event.pointerId);
+    } catch (err) { /* noop */ }
+    event.preventDefault();
+  }
+
+  function moveNoteDrag(event) {
+    if (!noteDragState || event.pointerId !== noteDragState.pointerId) return;
+    const dx = event.clientX - noteDragState.startX;
+    const dy = event.clientY - noteDragState.startY;
+    if (!noteDragState.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+    noteDragState.moved = true;
+    const left = clamp(noteDragState.startLeft + dx, 4, noteDragState.maxX);
+    const top = clamp(noteDragState.startTop + dy, 4, noteDragState.maxY);
+    noteDragState.node.style.left = Math.round(left) + 'px';
+    noteDragState.node.style.top = Math.round(top) + 'px';
+    event.preventDefault();
+  }
+
+  function endNoteDrag(event) {
+    if (!noteDragState) return;
+    if (event && event.pointerId !== noteDragState.pointerId) return;
+    const state = noteDragState;
+    noteDragState = null;
+    state.node.classList.remove('is-dragging');
+    state.node.style.zIndex = '';
+    try {
+      state.node.releasePointerCapture(state.pointerId);
+    } catch (err) { /* noop */ }
+
+    if (state.moved) {
+      saveNotePosition(
+        state.noteId,
+        parseFloat(state.node.style.left) || 0,
+        parseFloat(state.node.style.top) || 0
+      );
+    } else {
+      // 只有“点击/轻触”才打开详情；发生过拖拽位移不弹窗。
+      openNoteDetail(state.noteId);
+    }
+  }
+
+  function cancelNoteDrag() {
+    if (!noteDragState) return;
+    const state = noteDragState;
+    noteDragState = null;
+    state.node.classList.remove('is-dragging');
+    state.node.style.zIndex = '';
+    state.node.style.left = Math.round(state.startLeft) + 'px';
+    state.node.style.top = Math.round(state.startTop) + 'px';
   }
 
   function roomBackgroundUrl(scene) {
@@ -5441,6 +5695,7 @@
       danger: true
     }).then(function (ok) {
       if (!ok) return;
+      markCloudDeleted(KEYS.notes, noteId);
       Store.write(KEYS.notes, notes.filter(function (n) { return n.id !== noteId; }));
       renderRoom();
       toast('便签已移除', 'ok', 2000);
@@ -6174,7 +6429,7 @@
     return rolePick(role, 'chats', '');
   }
 
-  function createRoleTodo(role, at) {
+  async function createRoleTodo(role, at) {
     const data = Store.read(KEYS.tasks, { categories: [], tasks: [] });
     data.categories = data.categories || [];
     data.tasks = data.tasks || [];
@@ -6186,6 +6441,12 @@
     const title = rolePick(role, 'todos', '角色的待办');
     if (!title) return false;
     const safeTitle = title.slice(0, 90);
+    const localDup = data.tasks.some(function (task) {
+      return task.title === safeTitle && task.authorId === role.id;
+    });
+    if (localDup) return false;
+    const cloudDup = await cloudContentExists(CLOUD_TABLE_NAMES.todos, { title: safeTitle });
+    if (cloudDup) return false;
     const stamp = at.toISOString();
     data.tasks.push({
       id: uid('task'),
@@ -6205,15 +6466,22 @@
     return true;
   }
 
-  function createRoleNote(role, at) {
+  async function createRoleNote(role, at) {
     const text = rolePick(role, 'notes', '今天也有一点小小的好事。');
     if (!text) return false;
+    const safeText = text.slice(0, 180);
+    const notes = Store.read(KEYS.notes, []);
+    const localDup = notes.some(function (note) {
+      return note.text === safeText && note.authorId === role.id;
+    });
+    if (localDup) return false;
+    const cloudDup = await cloudContentExists(CLOUD_TABLE_NAMES.notes, { text: safeText });
+    if (cloudDup) return false;
     const color = NOTE_COLORS[Math.floor(Math.random() * NOTE_COLORS.length)];
     const stamp = at.toISOString();
-    const notes = Store.read(KEYS.notes, []);
     notes.push({
       id: uid('note'),
-      text: text.slice(0, 180),
+      text: safeText,
       color: color.id,
       shape: randomNoteShape(),
       xPct: 0,
@@ -6229,18 +6497,28 @@
     return true;
   }
 
-  function createRoleMood(role, at) {
+  async function createRoleMood(role, at) {
     const baseText = Math.random() < 0.55 ? rolePick(role, 'notes', '') : '';
+    const safeText = baseText.slice(0, 100);
     const chat = roleMaybeChat(role);
     const emoji = GLOBAL_EMOJI_POOL[Math.floor(Math.random() * GLOBAL_EMOJI_POOL.length)] || '😌';
     const moods = getMoodsStore();
     const key = dateKey(at);
     const list = Array.isArray(moods[key]) ? moods[key] : [];
+    const localDup = list.some(function (mood) {
+      return mood.emoji === emoji && String(mood.text || '') === safeText;
+    });
+    if (localDup) return false;
+    const cloudDup = await cloudContentExists(CLOUD_TABLE_NAMES.moods, {
+      emoji: emoji,
+      text: safeText
+    });
+    if (cloudDup) return false;
     list.push({
       id: uid('mood'),
       time: pad(at.getHours()) + ':' + pad(at.getMinutes()),
       emoji: emoji,
-      text: baseText.slice(0, 100),
+      text: safeText,
       chat: chat,
       createdAt: at.toISOString(),
       authorId: role.id,
@@ -6251,17 +6529,17 @@
     return true;
   }
 
-  function performRoleBehavior(role, at) {
+  async function performRoleBehavior(role, at) {
     const counts = { todos: 0, notes: 0, moods: 0 };
     if (!role || !role.settings) return counts;
     if (Math.random() < Number(role.settings.todoRate || 0)) {
-      if (createRoleTodo(role, at)) counts.todos += 1;
+      if (await createRoleTodo(role, at)) counts.todos += 1;
     }
     if (Math.random() < Number(role.settings.noteRate || 0)) {
-      if (createRoleNote(role, at)) counts.notes += 1;
+      if (await createRoleNote(role, at)) counts.notes += 1;
     }
     if (Math.random() < Number(role.settings.moodRate || 0)) {
-      if (createRoleMood(role, at)) counts.moods += 1;
+      if (await createRoleMood(role, at)) counts.moods += 1;
     }
     return counts;
   }
@@ -6305,47 +6583,49 @@
     Store.write(KEYS.roles, store, { silent: true });
   }
 
-  function compensateRoleOffline(store, now) {
+  async function compensateRoleOffline(store, now) {
     const total = { todos: 0, notes: 0, moods: 0, completed: 0 };
     const lastActive = Date.parse(store.lastActiveTime || '');
     if (!Number.isFinite(lastActive) || now.getTime() - lastActive <= 60000) return total;
-    store.roles.forEach(function (role) {
+    for (let r = 0; r < store.roles.length; r += 1) {
+      const role = store.roles[r];
       const cooldown = roleCooldownMs(role.settings);
       const ticks = Math.min(12, Math.floor((now.getTime() - lastActive) / cooldown));
-      if (ticks <= 0) return;
+      if (ticks <= 0) continue;
       for (let i = 0; i < ticks; i += 1) {
         const at = new Date(now.getTime() - (ticks - i) * cooldown);
-        const counts = performRoleBehavior(role, at);
+        const counts = await performRoleBehavior(role, at);
         total.todos += counts.todos;
         total.notes += counts.notes;
         total.moods += counts.moods;
       }
       store.lastTriggers[role.id] = now.toISOString();
-    });
+    }
     total.completed = checkRoleAutoComplete(now, store);
     store.lastActiveTime = now.toISOString();
     saveRoleStore(store);
     return total;
   }
 
-  function runRoleEngine() {
+  async function runRoleEngine() {
     if (roleEngineState.running) return;
     roleEngineState.running = true;
     try {
       const store = getRoleStore();
       const now = new Date();
       let changes = 0;
-      store.roles.forEach(function (role) {
+      for (let i = 0; i < store.roles.length; i += 1) {
+        const role = store.roles[i];
         const last = Date.parse(store.lastTriggers[role.id] || '');
         if (!Number.isFinite(last)) {
           store.lastTriggers[role.id] = now.toISOString();
-          return;
+          continue;
         }
-        if (now.getTime() - last < roleCooldownMs(role.settings)) return;
-        const counts = performRoleBehavior(role, now);
+        if (now.getTime() - last < roleCooldownMs(role.settings)) continue;
+        const counts = await performRoleBehavior(role, now);
         changes += counts.todos + counts.notes + counts.moods;
         store.lastTriggers[role.id] = now.toISOString();
-      });
+      }
       const completed = checkRoleAutoComplete(now, store);
       changes += completed;
       store.lastActiveTime = now.toISOString();
@@ -6359,12 +6639,12 @@
     }
   }
 
-  function runRoleManual(roleId) {
+  async function runRoleManual(roleId) {
     const store = getRoleStore();
     const role = roleById(roleId, store);
     if (!role) return;
     const now = new Date();
-    const counts = performRoleBehavior(role, now);
+    const counts = await performRoleBehavior(role, now);
     const completed = checkRoleAutoComplete(now, store);
     store.lastTriggers[role.id] = now.toISOString();
     store.lastActiveTime = now.toISOString();
@@ -6381,13 +6661,13 @@
     }
   }
 
-  function initRoleEngine() {
+  async function initRoleEngine() {
     const store = getRoleStore();
     const now = new Date();
     const lastActive = Date.parse(store.lastActiveTime || '');
     let compensation = { todos: 0, notes: 0, moods: 0, completed: 0 };
     if (Number.isFinite(lastActive) && now.getTime() - lastActive > 60000) {
-      compensation = compensateRoleOffline(store, now);
+      compensation = await compensateRoleOffline(store, now);
     }
     store.roles.forEach(function (role) {
       if (!store.lastTriggers[role.id]) store.lastTriggers[role.id] = now.toISOString();
@@ -6409,13 +6689,13 @@
       const last = Date.parse(roleEngineState.lastTickAt || '');
       if (!Number.isFinite(last) || Date.now() - last > 70000) runRoleEngine();
     }, 20000);
-    document.addEventListener('visibilitychange', function () {
+    document.addEventListener('visibilitychange', async function () {
       if (document.hidden) {
         saveRoleHeartbeat();
         return;
       }
       const fresh = getRoleStore();
-      const result = compensateRoleOffline(fresh, new Date());
+      const result = await compensateRoleOffline(fresh, new Date());
       if (result.todos + result.notes + result.moods + result.completed) softRefreshAfterRoleEngine();
       runRoleEngine();
     });
@@ -6661,7 +6941,9 @@
       }
       cloudState.hydrating = false;
       if (cloudIsActive()) {
-        await pushAllCloud();
+        await pushAllCloud({ replace: true });
+        cloudState.deleted = {};
+        saveCloudDeleted();
         CLOUD_SYNC_KEYS.forEach(function (key) {
           cloudState.snapshots[key] = JSON.stringify(Store.read(key, null));
         });
@@ -6678,6 +6960,11 @@
      事件绑定与初始化
      ========================================================================== */
   function bindGlobalEvents() {
+    document.addEventListener('pointerdown', beginNoteDrag, { passive: false });
+    document.addEventListener('pointermove', moveNoteDrag, { passive: false });
+    document.addEventListener('pointerup', endNoteDrag);
+    document.addEventListener('pointercancel', cancelNoteDrag);
+
     document.addEventListener('click', function (event) {
       if (event.target.closest('[data-note-detail-close]')) {
         event.preventDefault();
@@ -6772,6 +7059,7 @@
           }).then(function (ok) {
             if (!ok) return;
             const list = Store.read(KEYS.tasks, { categories: [], tasks: [] });
+            markCloudDeleted(KEYS.tasks, id);
             list.tasks = list.tasks.filter(function (t) { return t.id !== id; });
             Store.write(KEYS.tasks, list);
             renderPlan();
