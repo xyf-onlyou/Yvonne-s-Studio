@@ -3309,6 +3309,7 @@
               markCloudDeleted(KEYS.tasks, task.id);
               list.tasks = list.tasks.filter(function (t) { return t.id !== task.id; });
               Store.write(KEYS.tasks, list);
+              flushCloudQueue();
               renderPlan();
               toast('任务已删除', 'ok');
             });
@@ -5499,13 +5500,45 @@
     note.yPct = clamp(((top - 4) / maxY) * 100, 0, 100);
     note.positionManual = true;
     Store.write(KEYS.notes, notes, { silent: true });
+    updateCloudNotePosition(note);
+  }
+
+  async function updateCloudNotePosition(note) {
+    if (!cloudIsActive() || !cloudState.ready || !note || !note.id) return;
+    try {
+      const result = await sb.from(CLOUD_TABLE_NAMES.notes)
+        .select('id')
+        .eq('user_id', cloudState.userId)
+        .eq('is_deleted', false)
+        .contains('content', { id: note.id })
+        .limit(1);
+      if (result.error) throw result.error;
+      const row = result.data && result.data[0];
+      if (!row) return; // 队列会处理尚未插入云端的新便签
+      const update = await sb.from(CLOUD_TABLE_NAMES.notes)
+        .update({
+          content: note,
+          is_deleted: false,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', row.id)
+        .eq('user_id', cloudState.userId);
+      if (update.error) throw update.error;
+    } catch (err) {
+      console.warn('便签位置云端更新失败，将由队列重试：', err);
+    }
   }
 
   function beginNoteDrag(event) {
-    if (!event || event.button !== 0) return;
-    const node = event.target.closest ? event.target.closest('.sticky-note') : null;
+    if (!event) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const target = event.target && event.target.nodeType === 3
+      ? event.target.parentElement
+      : event.target;
+    if (!target || !target.closest) return;
+    const node = target.closest('.sticky-note');
     if (!node || !node.closest('#note-wall')) return;
-    if (event.target.closest('button, input, textarea, a, .sticky-btn')) return;
+    if (target.closest('button, input, textarea, a, .sticky-btn')) return;
     const inner = $('#note-wall-inner');
     if (!inner) return;
 
@@ -5529,6 +5562,7 @@
       node.setPointerCapture(event.pointerId);
     } catch (err) { /* noop */ }
     event.preventDefault();
+    event.stopPropagation();
   }
 
   function moveNoteDrag(event) {
@@ -5697,6 +5731,7 @@
       if (!ok) return;
       markCloudDeleted(KEYS.notes, noteId);
       Store.write(KEYS.notes, notes.filter(function (n) { return n.id !== noteId; }));
+      flushCloudQueue();
       renderRoom();
       toast('便签已移除', 'ok', 2000);
     });
@@ -6960,10 +6995,10 @@
      事件绑定与初始化
      ========================================================================== */
   function bindGlobalEvents() {
-    document.addEventListener('pointerdown', beginNoteDrag, { passive: false });
-    document.addEventListener('pointermove', moveNoteDrag, { passive: false });
-    document.addEventListener('pointerup', endNoteDrag);
-    document.addEventListener('pointercancel', cancelNoteDrag);
+    document.addEventListener('pointerdown', beginNoteDrag, { capture: true, passive: false });
+    document.addEventListener('pointermove', moveNoteDrag, { capture: true, passive: false });
+    document.addEventListener('pointerup', endNoteDrag, true);
+    document.addEventListener('pointercancel', cancelNoteDrag, true);
 
     document.addEventListener('click', function (event) {
       if (event.target.closest('[data-note-detail-close]')) {
@@ -7062,6 +7097,7 @@
             markCloudDeleted(KEYS.tasks, id);
             list.tasks = list.tasks.filter(function (t) { return t.id !== id; });
             Store.write(KEYS.tasks, list);
+            flushCloudQueue();
             renderPlan();
             toast('任务已删除', 'ok');
           });
