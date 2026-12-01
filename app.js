@@ -630,6 +630,13 @@
     return false;
   }
 
+  async function cloudTableHasAnyRows(table) {
+    if (!cloudIsActive()) return false;
+    const result = await sb.from(table).select('id').eq('user_id', cloudState.userId).limit(1);
+    if (result.error) throw result.error;
+    return !!(result.data && result.data.length);
+  }
+
   async function syncCloudRows(table, desired, deletedIds, replaceAll) {
     if (!cloudIsActive()) return;
     const rows = await cloudFetchRows(table, 'id, content, is_deleted', true);
@@ -805,22 +812,23 @@
       ]);
 
       const empty = !todoRows.length && !noteRows.length && !moodRows.length && !roleRows.length;
+      const anyMap = {
+        todos: await cloudTableHasAnyRows(CLOUD_TABLE_NAMES.todos),
+        notes: await cloudTableHasAnyRows(CLOUD_TABLE_NAMES.notes),
+        moods: await cloudTableHasAnyRows(CLOUD_TABLE_NAMES.moods),
+        roles: await cloudTableHasAnyRows(CLOUD_TABLE_NAMES.roles)
+      };
+      const anyGlobal = anyMap.todos || anyMap.notes || anyMap.moods || anyMap.roles;
+      const pushKeys = new Set();
+
       cloudState.hydrating = true;
       try {
-        if (empty) {
-          const hasAnyRows = await cloudHasAnyRows();
-          if (hasAnyRows) {
-            // 之前主动清空过：保留“空”，绝不把本地种子数据重新写回云端。
-            Store.write(KEYS.tasks, { categories: [], tasks: [] }, { silent: true });
-            Store.write(KEYS.notes, [], { silent: true });
-            Store.write(KEYS.moods, {}, { silent: true });
-            Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
-          } else {
-            // 全新账户：只在这种情况下上传本地初始数据。
-            cloudState.ready = true;
-            await pushAllCloud();
-          }
+        if (empty && !anyGlobal) {
+          // 真正的新账户：只在这种情况下上传本地初始数据。
+          cloudState.ready = true;
+          await pushAllCloud();
         } else {
+          // tasks
           if (todoRows.length) {
             const taskData = { categories: [], tasks: [] };
             todoRows.forEach(function (row) {
@@ -832,14 +840,24 @@
               }
             });
             Store.write(KEYS.tasks, taskData, { silent: true });
-          } else {
+          } else if (anyMap.todos) {
+            // 云端有软删除墓碑：说明用户主动清空过待办，本地也清空。
             Store.write(KEYS.tasks, { categories: [], tasks: [] }, { silent: true });
+          } else {
+            // 云端该表完全没有记录：保留本地配置，稍后补齐到云端。
+            pushKeys.add(KEYS.tasks);
           }
+
+          // notes
           if (noteRows.length) {
             Store.write(KEYS.notes, noteRows.map(function (row) { return row.content; }).filter(Boolean), { silent: true });
-          } else {
+          } else if (anyMap.notes) {
             Store.write(KEYS.notes, [], { silent: true });
+          } else {
+            pushKeys.add(KEYS.notes);
           }
+
+          // moods
           if (moodRows.length) {
             const moods = {};
             moodRows.forEach(function (row) {
@@ -851,13 +869,19 @@
               moods[date].push(content);
             });
             Store.write(KEYS.moods, moods, { silent: true });
-          } else {
+          } else if (anyMap.moods) {
             Store.write(KEYS.moods, {}, { silent: true });
+          } else {
+            pushKeys.add(KEYS.moods);
           }
+
+          // roles：为空且云端也没有墓碑时，绝不能把本地角色配置清空。
           if (roleRows.length && roleRows[0].data) {
             Store.write(KEYS.roles, roleRows[0].data, { silent: true });
-          } else {
+          } else if (anyMap.roles) {
             Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
+          } else {
+            pushKeys.add(KEYS.roles);
           }
         }
         applyCloudTombstonesToLocal();
@@ -868,6 +892,11 @@
       } finally {
         cloudState.hydrating = false;
       }
+
+      // 云端缺失但本地仍有配置的表：拉取完成后补齐（不是覆盖）。
+      pushKeys.forEach(function (key) {
+        if (cloudIsActive() && cloudState.ready) queueCloudSync(key);
+      });
 
       // 登录前/离线时留下的明确删除操作，在拉取完成后补发软删除。
       CLOUD_SYNC_KEYS.forEach(function (key) {
@@ -911,12 +940,18 @@
       cloudState.user = session.user;
       cloudState.userId = uid;
       hideLoginScreen();
-      if (sameUser) return;
+      stopRoleEngine();
+      if (sameUser) {
+        ensureRoleEngineStarted();
+        return;
+      }
       cloudState.ready = false;
       setAuthMessage('正在从云端同步数据…');
       try {
         await pullCloudData();
         hideLoginScreen();
+        // 云端数据拉取并渲染完成后，才启动角色引擎。
+        ensureRoleEngineStarted();
       } catch (err) {
         console.warn('云端初始化失败：', err);
         toast('云端同步失败，已保留本地缓存：' + (err.message || '请检查 SQL / 网络'), 'warn', 5600);
@@ -928,11 +963,13 @@
         cloudState.userId = null;
         cloudState.ready = false;
         hideLoginScreen();
+        ensureRoleEngineStarted();
         return;
       }
       cloudState.user = null;
       cloudState.userId = null;
       cloudState.ready = false;
+      stopRoleEngine();
       showLoginScreen();
       setAuthMessage('请登录后使用云端工作台。');
     }
@@ -950,6 +987,7 @@
       if (hasLocalMode()) {
         cloudState.disabled = true;
         hideLoginScreen();
+        ensureRoleEngineStarted();
         return;
       }
       setAuthMessage('Supabase SDK 加载失败，请检查网络或 CDN。仍可使用本地模式。', 'error');
@@ -958,6 +996,7 @@
         setLocalMode();
         cloudState.disabled = true;
         hideLoginScreen();
+        ensureRoleEngineStarted();
         toast('已进入本地模式；云端同步未启用。', 'warn', 3600);
       });
       return;
@@ -1019,6 +1058,7 @@
         setLocalMode();
         cloudState.disabled = true;
         hideLoginScreen();
+        ensureRoleEngineStarted();
         toast('已进入本地模式；之后可在设置中重新登录并同步。', 'warn', 3600);
       });
     }
@@ -1028,6 +1068,7 @@
         if (hasLocalMode()) {
           cloudState.disabled = true;
           hideLoginScreen();
+          ensureRoleEngineStarted();
           return;
         }
         setAuthMessage('读取登录状态失败：' + result.error.message, 'error');
@@ -1044,6 +1085,7 @@
         cloudState.user = null;
         cloudState.userId = null;
         cloudState.ready = false;
+        stopRoleEngine();
         showLoginScreen();
         setAuthMessage('已退出登录。', 'muted');
         return;
@@ -1063,6 +1105,7 @@
     cloudState.user = null;
     cloudState.userId = null;
     cloudState.ready = false;
+    stopRoleEngine();
     showLoginScreen();
     setAuthMessage('已退出登录。', 'muted');
   }
@@ -1074,6 +1117,7 @@
     }
     cloudState.disabled = false;
     clearLocalMode();
+    stopRoleEngine();
     showLoginScreen();
     setAuthMessage('登录后会从云端同步你的 ws_ 数据。');
     sb.auth.getSession().then(function (result) {
@@ -1146,6 +1190,17 @@
       console.warn('云端重复检查失败，继续本地生成：', err);
       return false;
     }
+  }
+
+  async function insertCloudRow(table, content) {
+    if (!cloudIsActive() || !cloudState.ready || !table || !content) return false;
+    const result = await sb.from(table).insert({
+      user_id: cloudState.userId,
+      content: content,
+      is_deleted: false
+    });
+    if (result.error) throw result.error;
+    return true;
   }
 
   function applyCloudTombstonesToLocal() {
@@ -1827,7 +1882,9 @@
     timer: null,
     watchdog: null,
     running: false,
-    lastTickAt: null
+    lastTickAt: null,
+    started: false,
+    engineBound: false
   };
 
   const noteDetailState = {
@@ -6294,7 +6351,7 @@
         '</div>' +
         '<div class="role-counts"><span>待办 <b>' + counts.todos + '</b><em>' + counts.pendingTodos + ' 未完成</em></span><span>便签 <b>' + counts.notes + '</b></span><span>心情 <b>' + counts.moods + '</b></span></div>' +
         '<div class="role-engine-heartbeat"><i></i><span>引擎运行中 · 每 60 秒自主轮询 · 上次检查 ' + escapeHTML(lastCheck) + '</span></div>' +
-        '<div class="role-engine-actions"><button class="btn btn-sm btn-ghost" type="button" data-action="role-run" data-role-id="' + escapeHTML(role.id) + '">立即掷骰（测试）</button><p>后台每 1 分钟检查一次；离线超过冷却时间时会自动补偿。</p></div>' +
+        '<div class="role-engine-actions"><button class="btn btn-sm btn-ghost" type="button" data-action="role-run" data-role-id="' + escapeHTML(role.id) + '">立即掷骰（测试）</button><button class="btn btn-sm btn-ghost" type="button" data-action="role-debug" title="在控制台输出角色引擎判断状态">调试</button><p>后台每 1 分钟检查一次；离线超过冷却时间时会自动补偿。</p></div>' +
       '</section>' +
       '</div>';
   }
@@ -6483,7 +6540,7 @@
     const cloudDup = await cloudContentExists(CLOUD_TABLE_NAMES.todos, { title: safeTitle });
     if (cloudDup) return false;
     const stamp = at.toISOString();
-    data.tasks.push({
+    const task = {
       id: uid('task'),
       categoryId: category.id,
       title: safeTitle,
@@ -6496,8 +6553,14 @@
       updatedAt: stamp,
       authorId: role.id,
       authorName: role.name
-    });
+    };
+    data.tasks.push(task);
     Store.write(KEYS.tasks, data);
+    try {
+      await insertCloudRow(CLOUD_TABLE_NAMES.todos, task);
+    } catch (err) {
+      console.warn('角色待办云端写入失败，将由队列重试：', err);
+    }
     return true;
   }
 
@@ -6514,7 +6577,7 @@
     if (cloudDup) return false;
     const color = NOTE_COLORS[Math.floor(Math.random() * NOTE_COLORS.length)];
     const stamp = at.toISOString();
-    notes.push({
+    const note = {
       id: uid('note'),
       text: safeText,
       color: color.id,
@@ -6527,8 +6590,14 @@
       authorName: role.name,
       createdAt: stamp,
       updatedAt: stamp
-    });
+    };
+    notes.push(note);
     Store.write(KEYS.notes, notes);
+    try {
+      await insertCloudRow(CLOUD_TABLE_NAMES.notes, note);
+    } catch (err) {
+      console.warn('角色便签云端写入失败，将由队列重试：', err);
+    }
     return true;
   }
 
@@ -6549,7 +6618,7 @@
       text: safeText
     });
     if (cloudDup) return false;
-    list.push({
+    const mood = {
       id: uid('mood'),
       time: pad(at.getHours()) + ':' + pad(at.getMinutes()),
       emoji: emoji,
@@ -6558,9 +6627,16 @@
       createdAt: at.toISOString(),
       authorId: role.id,
       authorName: role.name
-    });
+    };
+    list.push(mood);
     moods[key] = list;
     Store.write(KEYS.moods, moods);
+    try {
+      const cloudMood = Object.assign({}, mood, { __date: key });
+      await insertCloudRow(CLOUD_TABLE_NAMES.moods, cloudMood);
+    } catch (err) {
+      console.warn('角色心情云端写入失败，将由队列重试：', err);
+    }
     return true;
   }
 
@@ -6643,6 +6719,7 @@
   }
 
   async function runRoleEngine() {
+    if (!roleEngineState.started) return;
     if (roleEngineState.running) return;
     roleEngineState.running = true;
     try {
@@ -6666,7 +6743,10 @@
       store.lastActiveTime = now.toISOString();
       saveRoleStore(store);
       roleEngineState.lastTickAt = now.toISOString();
-      if (changes) softRefreshAfterRoleEngine();
+      if (changes) {
+        console.info('[Yvonne Studio] 角色引擎本轮生成', { changes: changes });
+        softRefreshAfterRoleEngine();
+      }
     } catch (err) {
       console.warn('角色引擎检查失败：', err);
     } finally {
@@ -6696,7 +6776,52 @@
     }
   }
 
+  function ensureRoleEngineStarted() {
+    if (roleEngineState.started) return;
+    roleEngineState.started = true;
+    initRoleEngine();
+  }
+
+  function stopRoleEngine() {
+    roleEngineState.started = false;
+    if (roleEngineState.timer) {
+      clearInterval(roleEngineState.timer);
+      roleEngineState.timer = null;
+    }
+    if (roleEngineState.watchdog) {
+      clearInterval(roleEngineState.watchdog);
+      roleEngineState.watchdog = null;
+    }
+  }
+
+  function debugRoleEngineState() {
+    const store = getRoleStore();
+    const now = Date.now();
+    const log = {
+      started: roleEngineState.started,
+      running: roleEngineState.running,
+      lastTickAt: roleEngineState.lastTickAt,
+      roles: []
+    };
+    store.roles.forEach(function (role) {
+      const last = Date.parse(store.lastTriggers[role.id] || '');
+      const cooldown = roleCooldownMs(role.settings);
+      log.roles.push({
+        id: role.id,
+        name: role.name,
+        settings: role.settings,
+        cooldownMs: cooldown,
+        lastTriggerAt: store.lastTriggers[role.id] || null,
+        elapsedMs: Number.isFinite(last) ? now - last : null,
+        cooldownDue: Number.isFinite(last) ? now - last >= cooldown : true
+      });
+    });
+    console.log('[Yvonne Studio] 角色引擎调试状态', log);
+    return log;
+  }
+
   async function initRoleEngine() {
+    if (roleEngineState.started !== true) roleEngineState.started = true;
     const store = getRoleStore();
     const now = new Date();
     const lastActive = Date.parse(store.lastActiveTime || '');
@@ -6718,23 +6843,27 @@
     }
     if (roleEngineState.timer) clearInterval(roleEngineState.timer);
     roleEngineState.timer = setInterval(runRoleEngine, 60000);
-    // 浏览器后台会节流 60s 定时器；watchdog 负责补跑，保证自主触发不被鼠标/输入事件绑架。
     if (roleEngineState.watchdog) clearInterval(roleEngineState.watchdog);
     roleEngineState.watchdog = setInterval(function () {
       const last = Date.parse(roleEngineState.lastTickAt || '');
       if (!Number.isFinite(last) || Date.now() - last > 70000) runRoleEngine();
     }, 20000);
-    document.addEventListener('visibilitychange', async function () {
-      if (document.hidden) {
-        saveRoleHeartbeat();
-        return;
-      }
-      const fresh = getRoleStore();
-      const result = await compensateRoleOffline(fresh, new Date());
-      if (result.todos + result.notes + result.moods + result.completed) softRefreshAfterRoleEngine();
-      runRoleEngine();
-    });
-    window.addEventListener('beforeunload', saveRoleHeartbeat);
+
+    if (!roleEngineState.engineBound) {
+      roleEngineState.engineBound = true;
+      document.addEventListener('visibilitychange', async function () {
+        if (!roleEngineState.started) return;
+        if (document.hidden) {
+          saveRoleHeartbeat();
+          return;
+        }
+        const fresh = getRoleStore();
+        const result = await compensateRoleOffline(fresh, new Date());
+        if (result.todos + result.notes + result.moods + result.completed) softRefreshAfterRoleEngine();
+        runRoleEngine();
+      });
+      window.addEventListener('beforeunload', saveRoleHeartbeat);
+    }
   }
 
   function moodlogFilterOptions() {
@@ -7230,6 +7359,7 @@
         case 'role-delete': deleteRoleById(actionEl.getAttribute('data-role-id')); break;
         case 'role-save': saveRoleDraft(); break;
         case 'role-run': runRoleManual(actionEl.getAttribute('data-role-id')); break;
+        case 'role-debug': debugRoleEngineState(); toast('角色引擎调试状态已输出到控制台（F12）', 'ok', 2600); break;
         case 'role-pool-import': {
           const pool = actionEl.getAttribute('data-pool');
           const input = $('#role-pool-input-' + pool);
@@ -7584,7 +7714,12 @@
     initBrandOrbitCanvas();
     bindGlobalEvents();
     initGsapInteractions();
-    initRoleEngine();
+
+    // 调试入口：控制台执行 __yvonne.debugRoleEngine() / __yvonne.runRoleManual('r1')
+    window.__yvonne = window.__yvonne || {};
+    window.__yvonne.debugRoleEngine = debugRoleEngineState;
+    window.__yvonne.runRoleManual = runRoleManual;
+
     window.addEventListener('resize', debounce(function () {
       if (AppState.currentView === 'room') {
         layoutStickyNotes(Store.read(KEYS.notes, []), false);

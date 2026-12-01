@@ -12,6 +12,12 @@ alter table public.ws_notes
 alter table public.ws_roles
   add column if not exists is_deleted boolean not null default false;
 
+-- 修复老数据：null 一律改为 false，避免 .eq('is_deleted', false) 漏掉旧记录。
+update public.ws_todos set is_deleted = false where is_deleted is null;
+update public.ws_moods set is_deleted = false where is_deleted is null;
+update public.ws_notes set is_deleted = false where is_deleted is null;
+update public.ws_roles set is_deleted = false where is_deleted is null;
+
 create index if not exists ws_todos_user_deleted_idx
   on public.ws_todos (user_id, is_deleted);
 create index if not exists ws_moods_user_deleted_idx
@@ -28,3 +34,4 @@ revoke delete on public.ws_notes from authenticated;
 revoke delete on public.ws_roles from authenticated;
 
 -- 前端查询条件：.eq('user_id', uid).eq('is_deleted', false)
+
