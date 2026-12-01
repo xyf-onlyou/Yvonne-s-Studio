@@ -773,14 +773,24 @@
           cloudState.snapshots[key] = before;
         } catch (err) {
           console.warn('云端同步失败：', key, err);
+          const table = cloudTableForKey(key);
+          const hasPendingDeletes = table && Array.isArray(cloudState.deleted[table]) && cloudState.deleted[table].length > 0;
           const current = JSON.stringify(Store.read(key, null));
-          if (current === before && Object.prototype.hasOwnProperty.call(cloudState.snapshots, key)) {
+          // 删除操作绝不能回滚，否则用户刚删的便签会立刻“复活”。
+          // 保留删除墓碑，下一次拉取/重试时继续软删除。
+          if (!hasPendingDeletes && current === before && Object.prototype.hasOwnProperty.call(cloudState.snapshots, key)) {
             cloudState.hydrating = true;
             Store.write(key, JSON.parse(cloudState.snapshots[key]), { silent: true });
             cloudState.hydrating = false;
             if (AppState.booted) renderCurrentView();
           }
-          toast('云端同步失败，已回滚到上次同步状态：' + (err.message || '网络错误'), 'error', 5600);
+          toast(
+            hasPendingDeletes
+              ? '云端删除同步失败，删除结果已保留在本地，稍后重试：'
+              : '云端同步失败，已回滚到上次同步状态：',
+            'error',
+            5600
+          );
         }
       }
     } finally {
@@ -875,13 +885,29 @@
             pushKeys.add(KEYS.moods);
           }
 
-          // roles：为空且云端也没有墓碑时，绝不能把本地角色配置清空。
-          if (roleRows.length && roleRows[0].data) {
-            Store.write(KEYS.roles, roleRows[0].data, { silent: true });
-          } else if (anyMap.roles) {
-            Store.write(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} }, { silent: true });
+          // roles：云端为空时优先保留本地角色配置。
+          // 即使云端只有软删除的旧角色行，也不能把本地角色引擎配置清空。
+          const cloudRoleData = roleRows.length ? roleRows[0].data : null;
+          if (cloudRoleData && Array.isArray(cloudRoleData.roles) && cloudRoleData.roles.length) {
+            Store.write(KEYS.roles, cloudRoleData, { silent: true });
           } else {
-            pushKeys.add(KEYS.roles);
+            const localRoleStore = Store.read(KEYS.roles, { roles: [], lastActiveTime: nowISO(), lastTriggers: {} });
+            if (Array.isArray(localRoleStore.roles) && localRoleStore.roles.length) {
+              pushKeys.add(KEYS.roles);
+            } else if (ROLE_SEED.length) {
+              // 旧版本曾把 roles 清空；没有云端活跃角色时恢复一个默认角色，
+              // 避免角色引擎没有任何角色可运行。
+              const recovered = {
+                roles: clone(ROLE_SEED).map(normalizeRole),
+                lastActiveTime: nowISO(),
+                lastTriggers: {}
+              };
+              Store.write(KEYS.roles, recovered, { silent: true });
+              pushKeys.add(KEYS.roles);
+              console.warn('未找到云端角色配置，已恢复默认角色种子。');
+            } else if (!anyMap.roles) {
+              pushKeys.add(KEYS.roles);
+            }
           }
         }
         applyCloudTombstonesToLocal();
@@ -6643,15 +6669,27 @@
   async function performRoleBehavior(role, at) {
     const counts = { todos: 0, notes: 0, moods: 0 };
     if (!role || !role.settings) return counts;
-    if (Math.random() < Number(role.settings.todoRate || 0)) {
+    const roll = {
+      role: role.name,
+      todo: Math.random(),
+      note: Math.random(),
+      mood: Math.random()
+    };
+    if (roll.todo < Number(role.settings.todoRate || 0)) {
       if (await createRoleTodo(role, at)) counts.todos += 1;
     }
-    if (Math.random() < Number(role.settings.noteRate || 0)) {
+    if (roll.note < Number(role.settings.noteRate || 0)) {
       if (await createRoleNote(role, at)) counts.notes += 1;
     }
-    if (Math.random() < Number(role.settings.moodRate || 0)) {
+    if (roll.mood < Number(role.settings.moodRate || 0)) {
       if (await createRoleMood(role, at)) counts.moods += 1;
     }
+    console.debug('[角色引擎] 掷骰', {
+      role: role.name,
+      rates: role.settings,
+      roll: roll,
+      generated: counts
+    });
     return counts;
   }
 
@@ -6829,6 +6867,7 @@
     if (Number.isFinite(lastActive) && now.getTime() - lastActive > 60000) {
       compensation = await compensateRoleOffline(store, now);
     }
+    if (!roleEngineState.started) return;
     store.roles.forEach(function (role) {
       if (!store.lastTriggers[role.id]) store.lastTriggers[role.id] = now.toISOString();
     });

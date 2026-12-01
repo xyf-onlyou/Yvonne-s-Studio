@@ -128,6 +128,7 @@ create policy "ws_roles_own_all"
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
 
+grant usage on schema public to authenticated;
 grant select, insert, update, delete on public.ws_todos to authenticated;
 grant select, insert, update, delete on public.ws_moods to authenticated;
 grant select, insert, update, delete on public.ws_notes to authenticated;

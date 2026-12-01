@@ -67,7 +67,7 @@
 2. 也可以打开「设置与偏好 → APP · 桌面应用 → 安装到桌面」；
 3. 安装后以独立窗口运行，断网后仍能打开已缓存的页面壳。
 
-> `file://` 双击打开不支持 Service Worker 和 PWA 安装，这是浏览器安全限制；需要安装时请用 `localhost` 或静态托管地址。SW 缓存使用 `yvonne-studio-v3` 版本号，更新静态文件后可在 `sw.js` 中递增版本。
+> `file://` 双击打开不支持 Service Worker 和 PWA 安装，这是浏览器安全限制；需要安装时请用 `localhost` 或静态托管地址。SW 缓存使用 `yvonne-studio-v4` 版本号，更新静态文件后可在 `sw.js` 中递增版本。
 
 ### 浏览器建议
 
